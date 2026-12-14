@@ -1,0 +1,6 @@
+{
+  "name": "FANSUB by PRIZE FOR DICE",
+  "description": "A fan-made streaming and subtitle platform by PRIZE FOR DICE for watching curated DICE artist videos with multi-language subtitles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html {
+    background-color: #141414;
+    color: #ffffff;
+    font-family: "Plus Jakarta Sans", "Noto Sans Thai", -apple-system, BlinkMacSystemFont, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: "Outfit", "Noto Sans Thai", sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: "JetBrains Mono", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .font-subtitle {
+    font-family: "Noto Sans", "Noto Sans Thai", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    line-height: 1.45;
+    letter-spacing: 0.012em;
+    text-wrap: balance;
+    font-feature-settings: "kern" 1, "liga" 1;
+  }
+
+  .subtitle-size-sm {
+    font-size: clamp(0.75rem, 1.15vw + 0.38rem, 1.125rem);
+  }
+
+  .subtitle-size-md {
+    font-size: clamp(0.875rem, 1.55vw + 0.42rem, 1.425rem);
+  }
+
+  .subtitle-size-lg {
+    font-size: clamp(1rem, 1.95vw + 0.48rem, 1.75rem);
+  }
+
+  .subtitle-size-xl {
+    font-size: clamp(1.125rem, 2.35vw + 0.55rem, 2.15rem);
+  }
+}
+
+/* Hide horizontal carousel scrollbars cleanly while preserving wheel/touch scroll */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

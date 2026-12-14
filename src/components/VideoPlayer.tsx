@@ -1,0 +1,1919 @@
+import Hls from 'hls.js';
+import {
+  ArrowLeft,
+  Captions,
+  Gauge,
+  Maximize,
+  Minimize,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Settings,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getCopy } from '../i18n/translations';
+import { contentService } from '../services/contentService';
+import { SubtitleTrack, UiLanguage, VideoItem } from '../types/fansub';
+import {
+  extractYouTubeVideoId,
+  formatTimecode,
+  parseSubtitleCues,
+  resolveEmbedUrl,
+  SubtitleCue,
+} from '../utils/subtitleUtils';
+
+interface YTPlayerInstance {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  getVideoLoadedFraction: () => number;
+  getPlayerState: () => number;
+  setVolume: (volume: number) => void;
+  mute: () => void;
+  unMute: () => void;
+  isMuted: () => boolean;
+  setPlaybackRate: (rate: number) => void;
+  getAvailableQualityLevels?: () => string[];
+  getPlaybackQuality?: () => string;
+  setPlaybackQuality?: (suggestedQuality: string) => void;
+  unloadModule?: (moduleName: string) => void;
+  setOption?: (module: string, option: string, value: unknown) => void;
+  destroy: () => void;
+}
+
+interface YTNamespace {
+  Player: new (
+    element: HTMLElement | string,
+    options: {
+      videoId: string;
+      width?: string | number;
+      height?: string | number;
+      playerVars?: Record<string, string | number>;
+      events?: {
+        onReady?: (event: { target: YTPlayerInstance }) => void;
+        onStateChange?: (event: { data: number; target: YTPlayerInstance }) => void;
+        onApiChange?: (event: { target: YTPlayerInstance }) => void;
+        onPlaybackQualityChange?: (event: { data: string; target: YTPlayerInstance }) => void;
+        onError?: (event: { data: number }) => void;
+      };
+    }
+  ) => YTPlayerInstance;
+  PlayerState?: {
+    UNSTARTED: number;
+    ENDED: number;
+    PLAYING: number;
+    PAUSED: number;
+    BUFFERING: number;
+    CUED: number;
+  };
+}
+
+declare global {
+  interface Window {
+    YT?: YTNamespace;
+    onYouTubeIframeAPIReady?: () => void;
+    __fansubYtApiPromise?: Promise<YTNamespace>;
+  }
+}
+
+function loadYouTubeIframeApi(): Promise<YTNamespace> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Browser environment required'));
+  }
+  if (window.YT?.Player) {
+    return Promise.resolve(window.YT);
+  }
+  if (window.__fansubYtApiPromise) {
+    return window.__fansubYtApiPromise;
+  }
+
+  window.__fansubYtApiPromise = new Promise<YTNamespace>((resolve, reject) => {
+    const existingCb = window.onYouTubeIframeAPIReady;
+    const timeoutId = window.setTimeout(() => {
+      window.__fansubYtApiPromise = undefined;
+      reject(new Error('YouTube IFrame API load timeout'));
+    }, 8000);
+
+    window.onYouTubeIframeAPIReady = () => {
+      window.clearTimeout(timeoutId);
+      if (typeof existingCb === 'function') {
+        try {
+          existingCb();
+        } catch {
+          // Ignore callback error
+        }
+      }
+      if (window.YT?.Player) {
+        resolve(window.YT);
+      } else {
+        window.__fansubYtApiPromise = undefined;
+        reject(new Error('YouTube IFrame API unavailable'));
+      }
+    };
+
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      'script[src="https://www.youtube.com/iframe_api"]'
+    );
+    if (!existingScript) {
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      script.onerror = () => {
+        window.clearTimeout(timeoutId);
+        window.__fansubYtApiPromise = undefined;
+        reject(new Error('Failed to load YouTube IFrame API'));
+      };
+      document.head.appendChild(script);
+    }
+  });
+
+  return window.__fansubYtApiPromise;
+}
+
+interface VideoPlayerProps {
+  video: VideoItem;
+  uiLang: UiLanguage;
+  onBack: () => void;
+  onProgressUpdated: () => void;
+}
+
+type SubtitleSizeKey = 'sm' | 'md' | 'lg' | 'xl';
+type SubtitleBgPreset = 'none' | 'dark' | 'solid' | 'purple';
+
+interface SubtitleStyleConfig {
+  fontSize: SubtitleSizeKey;
+  textOpacity: number;
+  bgPreset: SubtitleBgPreset;
+  bgOpacity: number;
+}
+
+const SUBTITLE_STYLE_STORAGE_KEY = 'fansub_subtitle_style_v1';
+
+const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {
+  fontSize: 'md',
+  textOpacity: 1,
+  bgPreset: 'dark',
+  bgOpacity: 0.78,
+};
+
+function loadSavedSubtitleStyle(): SubtitleStyleConfig {
+  try {
+    const raw = localStorage.getItem(SUBTITLE_STYLE_STORAGE_KEY);
+    if (!raw) return DEFAULT_SUBTITLE_STYLE;
+    const parsed = JSON.parse(raw) as Partial<SubtitleStyleConfig>;
+    return {
+      fontSize:
+        parsed.fontSize === 'sm' ||
+        parsed.fontSize === 'md' ||
+        parsed.fontSize === 'lg' ||
+        parsed.fontSize === 'xl'
+          ? parsed.fontSize
+          : DEFAULT_SUBTITLE_STYLE.fontSize,
+      textOpacity:
+        typeof parsed.textOpacity === 'number'
+          ? Math.min(1, Math.max(0.4, parsed.textOpacity))
+          : DEFAULT_SUBTITLE_STYLE.textOpacity,
+      bgPreset:
+        parsed.bgPreset === 'none' ||
+        parsed.bgPreset === 'dark' ||
+        parsed.bgPreset === 'solid' ||
+        parsed.bgPreset === 'purple'
+          ? parsed.bgPreset
+          : DEFAULT_SUBTITLE_STYLE.bgPreset,
+      bgOpacity:
+        typeof parsed.bgOpacity === 'number'
+          ? Math.min(1, Math.max(0, parsed.bgOpacity))
+          : DEFAULT_SUBTITLE_STYLE.bgOpacity,
+    };
+  } catch {
+    return DEFAULT_SUBTITLE_STYLE;
+  }
+}
+
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+interface QualityOption {
+  id: string;
+  label: string;
+  shortLabel: string;
+  hlsLevel?: number;
+  ytQuality?: string;
+}
+
+const YT_QUALITY_META: Record<string, { label: string; shortLabel: string; order: number }> = {
+  highres: { label: '2160p+ (4K+)', shortLabel: '4K+', order: 90 },
+  hd2160: { label: '2160p (4K)', shortLabel: '4K', order: 80 },
+  hd1440: { label: '1440p (2K)', shortLabel: '1440p', order: 70 },
+  hd1080: { label: '1080p (HD)', shortLabel: '1080p', order: 60 },
+  hd720: { label: '720p (HD)', shortLabel: '720p', order: 50 },
+  large: { label: '480p', shortLabel: '480p', order: 40 },
+  medium: { label: '360p', shortLabel: '360p', order: 30 },
+  small: { label: '240p', shortLabel: '240p', order: 20 },
+  tiny: { label: '144p', shortLabel: '144p', order: 10 },
+};
+
+function formatResolutionMeta(height: number, bitrate = 0): { label: string; shortLabel: string } {
+  if (height >= 2160) {
+    return { label: `${height}p (4K)`, shortLabel: '4K' };
+  }
+  if (height >= 1440) {
+    return { label: `${height}p (2K)`, shortLabel: `${height}p` };
+  }
+  if (height > 0) {
+    return { label: `${height}p`, shortLabel: `${height}p` };
+  }
+  const kbps = `${Math.round(bitrate / 1000)}kbps`;
+  return { label: kbps, shortLabel: kbps };
+}
+
+const FONT_SIZE_CLASSES: Record<SubtitleSizeKey, string> = {
+  sm: 'subtitle-size-sm',
+  md: 'subtitle-size-md',
+  lg: 'subtitle-size-lg',
+  xl: 'subtitle-size-xl',
+};
+
+export const VideoPlayer: React.FC<VideoPlayerProps> = ({
+  video,
+  uiLang,
+  onBack,
+  onProgressUpdated,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const ytMountRef = useRef<HTMLDivElement>(null);
+  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const idleTimerRef = useRef<number | null>(null);
+
+  const copy = getCopy(uiLang);
+  const title = uiLang === 'th' && video.titleTh ? video.titleTh : video.title;
+
+  const isEmbed = video.sourceType === 'embed';
+  const ytVideoId = useMemo(
+    () => (isEmbed ? extractYouTubeVideoId(video.videoUrl) : null),
+    [isEmbed, video.videoUrl]
+  );
+  const isYouTube = isEmbed && Boolean(ytVideoId);
+  const isGenericEmbed = isEmbed && !ytVideoId;
+
+  const [ytReady, setYtReady] = useState(false);
+  const [ytApiFallback, setYtApiFallback] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(0.9);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(video.durationSeconds || 0);
+  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [openMenu, setOpenMenu] = useState<
+    'subtitles' | 'subtitleStyle' | 'speed' | 'quality' | null
+  >(null);
+  const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([]);
+  const [activeQualityId, setActiveQualityId] = useState<string>('auto');
+  const [actualQualityLabel, setActualQualityLabel] = useState<string>('');
+  const [resumedBanner, setResumedBanner] = useState<number | null>(null);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+
+  // Generic embed fallback timer + fine subtitle sync offset
+  const [embedTimerRunning, setEmbedTimerRunning] = useState(false);
+  const [subTimeOffset, setSubTimeOffset] = useState(0);
+
+  // Customizable subtitle appearance state (persisted in LocalStorage)
+  const [subStyle, setSubStyle] = useState<SubtitleStyleConfig>(() =>
+    loadSavedSubtitleStyle()
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SUBTITLE_STYLE_STORAGE_KEY, JSON.stringify(subStyle));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [subStyle]);
+
+  // Pick initial subtitle matching current UI language, or first available track
+  const initialTrackId = useMemo(() => {
+    if (video.subtitles.length === 0) return 'off';
+    const matching = video.subtitles.find((s) => s.lang === uiLang);
+    return matching?.id ?? video.subtitles[0].id;
+  }, [video.subtitles, uiLang]);
+
+  const [activeTrackId, setActiveTrackId] = useState<string>(initialTrackId);
+  const [parsedCues, setParsedCues] = useState<SubtitleCue[]>([]);
+
+  useEffect(() => {
+    setActiveTrackId(initialTrackId);
+  }, [video.id, initialTrackId]);
+
+  const pipSupported =
+    !isEmbed &&
+    typeof document !== 'undefined' &&
+    'pictureInPictureEnabled' in document &&
+    Boolean(document.pictureInPictureEnabled);
+
+  const embedSrc = useMemo(
+    () => (isEmbed ? resolveEmbedUrl(video.videoUrl) : ''),
+    [isEmbed, video.videoUrl]
+  );
+
+  // Lock background page vertical/horizontal scroll while VideoPlayer is open
+  useEffect(() => {
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    const prevBodyOverscroll = document.body.style.overscrollBehavior;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overscrollBehavior = 'none';
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overscrollBehavior = prevBodyOverscroll;
+    };
+  }, []);
+
+  const disableYouTubeCaptions = useCallback((player: YTPlayerInstance) => {
+    try {
+      player.setOption?.('captions', 'track', {});
+      player.unloadModule?.('captions');
+      player.unloadModule?.('cc');
+    } catch {
+      // Ignore if module has not initialized yet
+    }
+  }, []);
+
+  const syncYouTubeQualities = useCallback(
+    (player: YTPlayerInstance) => {
+      try {
+        const rawLevels = player.getAvailableQualityLevels?.() ?? [];
+        const knownCodes = rawLevels.filter((q) => q !== 'auto' && Boolean(YT_QUALITY_META[q]));
+        const fallbackCodes = ['hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small'];
+        const codesToUse = knownCodes.length > 0 ? knownCodes : fallbackCodes;
+
+        const sortedCodes = [...new Set(codesToUse)].sort(
+          (a, b) => (YT_QUALITY_META[b]?.order ?? 0) - (YT_QUALITY_META[a]?.order ?? 0)
+        );
+
+        const options: QualityOption[] = [
+          {
+            id: 'auto',
+            label: copy.qualityAuto,
+            shortLabel: copy.qualityAuto,
+            ytQuality: 'default',
+          },
+          ...sortedCodes.map((code) => ({
+            id: code,
+            label: YT_QUALITY_META[code]?.label ?? code,
+            shortLabel: YT_QUALITY_META[code]?.shortLabel ?? code,
+            ytQuality: code,
+          })),
+        ];
+
+        setQualityOptions(options);
+
+        const currentQ = player.getPlaybackQuality?.();
+        if (currentQ && YT_QUALITY_META[currentQ]) {
+          setActualQualityLabel(YT_QUALITY_META[currentQ].shortLabel);
+        }
+      } catch {
+        // Ignore bridge errors
+      }
+    },
+    [copy.qualityAuto]
+  );
+
+  useEffect(() => {
+    setActiveQualityId('auto');
+    setActualQualityLabel('');
+    setQualityOptions([]);
+  }, [video.id]);
+
+  // Initialize official YouTube IFrame Player API for seamless auto-synced subtitles
+  useEffect(() => {
+    if (!isYouTube || !ytVideoId) return;
+
+    let cancelled = false;
+    setYtReady(false);
+    setYtApiFallback(false);
+    setMediaError(null);
+    setIsPlaying(false);
+    setIsBuffering(false);
+
+    loadYouTubeIframeApi()
+      .then((YT) => {
+        if (cancelled || !ytMountRef.current) return;
+
+        ytMountRef.current.innerHTML = '';
+        const playerNode = document.createElement('div');
+        playerNode.className = 'w-full h-full';
+        ytMountRef.current.appendChild(playerNode);
+
+        const player = new YT.Player(playerNode, {
+          videoId: ytVideoId,
+          width: '100%',
+          height: '100%',
+          playerVars: {
+            rel: 0,
+            modestbranding: 1,
+            playsinline: 1,
+            controls: 0,
+            disablekb: 1,
+            fs: 0,
+            iv_load_policy: 3,
+            cc_load_policy: 0,
+            enablejsapi: 1,
+            origin: window.location.origin,
+          },
+          events: {
+            onReady: (event) => {
+              if (cancelled) return;
+              const target = event.target;
+              ytPlayerRef.current = target;
+              setYtReady(true);
+              disableYouTubeCaptions(target);
+              syncYouTubeQualities(target);
+
+              const ytDuration = target.getDuration();
+              if (Number.isFinite(ytDuration) && ytDuration > 0) {
+                setDuration(ytDuration);
+              }
+
+              target.setVolume(Math.round(volume * 100));
+              if (isMuted) {
+                target.mute();
+              }
+              target.setPlaybackRate(playbackRate);
+
+              const saved = contentService.getWatchProgress(video.id);
+              const effectiveDur =
+                Number.isFinite(ytDuration) && ytDuration > 0
+                  ? ytDuration
+                  : video.durationSeconds;
+              if (
+                saved &&
+                saved.currentTime > 2 &&
+                (!effectiveDur || saved.currentTime < effectiveDur - 2)
+              ) {
+                target.seekTo(saved.currentTime, true);
+                setCurrentTime(saved.currentTime);
+                setResumedBanner(saved.currentTime);
+                window.setTimeout(() => setResumedBanner(null), 6000);
+              }
+
+              try {
+                target.playVideo();
+              } catch {
+                // Browser requires explicit click if autoplay blocked
+              }
+            },
+            onApiChange: (event) => {
+              if (!cancelled) {
+                disableYouTubeCaptions(event.target);
+                syncYouTubeQualities(event.target);
+              }
+            },
+            onPlaybackQualityChange: (event) => {
+              if (cancelled) return;
+              const q = event.data;
+              if (q && YT_QUALITY_META[q]) {
+                setActualQualityLabel(YT_QUALITY_META[q].shortLabel);
+              }
+              syncYouTubeQualities(event.target);
+            },
+            onStateChange: (event) => {
+              if (cancelled) return;
+              const state = event.data;
+              const target = event.target;
+              if (state === 1 || state === 3 || state === 5) {
+                disableYouTubeCaptions(target);
+                syncYouTubeQualities(target);
+              }
+              // -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
+              setIsPlaying(state === 1);
+              setIsBuffering(state === 3);
+
+              const t = target.getCurrentTime();
+              if (Number.isFinite(t)) {
+                setCurrentTime(t);
+              }
+              const d = target.getDuration();
+              if (Number.isFinite(d) && d > 0) {
+                setDuration(d);
+              }
+              if (state === 0 || state === 2) {
+                const dur = Number.isFinite(d) && d > 0 ? d : duration;
+                if (Number.isFinite(t) && dur > 0) {
+                  contentService.saveWatchProgress(video.id, t, dur);
+                  onProgressUpdated();
+                }
+              }
+            },
+            onError: () => {
+              if (!cancelled) {
+                setMediaError(
+                  'Unable to load this YouTube video. Embedding may be restricted by the uploader.'
+                );
+              }
+            },
+          },
+        });
+
+        ytPlayerRef.current = player;
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setYtApiFallback(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // Ignore destroy error
+        }
+        ytPlayerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isYouTube, ytVideoId, video.id]);
+
+  // High-frequency ~30fps time sync for YouTube and HTML5 video so HH:MM:SS:FF ticks smoothly
+  const lastYtTimeRef = useRef(0);
+  const lastYtPerfRef = useRef(0);
+
+  useEffect(() => {
+    if (isYouTube && !ytReady) return;
+    if (isGenericEmbed || ytApiFallback) return;
+
+    if (!isPlaying) {
+      if (isYouTube && ytPlayerRef.current && ytReady) {
+        try {
+          const t = ytPlayerRef.current.getCurrentTime();
+          if (Number.isFinite(t)) {
+            lastYtTimeRef.current = t;
+            lastYtPerfRef.current = performance.now();
+            setCurrentTime(t);
+          }
+          const d = ytPlayerRef.current.getDuration();
+          if (Number.isFinite(d) && d > 0) {
+            setDuration(d);
+            const frac = ytPlayerRef.current.getVideoLoadedFraction();
+            if (Number.isFinite(frac) && frac >= 0) {
+              setBufferedEnd(frac * d);
+            }
+          }
+        } catch {
+          // Ignore transient bridge error
+        }
+      }
+      return;
+    }
+
+    lastYtPerfRef.current = performance.now();
+    let rafId = 0;
+    let lastRenderPerf = 0;
+
+    const tick = (now: number) => {
+      if (now - lastRenderPerf >= 32) {
+        lastRenderPerf = now;
+        if (isYouTube && ytPlayerRef.current) {
+          try {
+            const rawT = ytPlayerRef.current.getCurrentTime();
+            if (Number.isFinite(rawT)) {
+              if (Math.abs(rawT - lastYtTimeRef.current) > 0.001) {
+                lastYtTimeRef.current = rawT;
+                lastYtPerfRef.current = now;
+                setCurrentTime(rawT);
+              } else {
+                const elapsed = ((now - lastYtPerfRef.current) / 1000) * playbackRate;
+                setCurrentTime(rawT + Math.min(0.25, Math.max(0, elapsed)));
+              }
+            }
+            const d = ytPlayerRef.current.getDuration();
+            if (Number.isFinite(d) && d > 0) {
+              setDuration(d);
+              const frac = ytPlayerRef.current.getVideoLoadedFraction();
+              if (Number.isFinite(frac) && frac >= 0) {
+                setBufferedEnd(frac * d);
+              }
+            }
+          } catch {
+            // Ignore transient bridge error
+          }
+        } else if (videoRef.current) {
+          setCurrentTime(videoRef.current.currentTime);
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isYouTube, ytReady, isGenericEmbed, ytApiFallback, isPlaying, playbackRate]);
+
+  // Fallback postMessage + manual timer for generic embeds or when YT API script is blocked
+  useEffect(() => {
+    if (!isGenericEmbed && !ytApiFallback) return;
+
+    const onMessage = (event: MessageEvent) => {
+      if (typeof event.data !== 'string') return;
+      try {
+        const msg = JSON.parse(event.data) as {
+          event?: string;
+          info?: { currentTime?: number; playerState?: number };
+        };
+        if (msg.event === 'infoDelivery' && msg.info) {
+          if (typeof msg.info.currentTime === 'number') {
+            setCurrentTime(msg.info.currentTime);
+          }
+          if (typeof msg.info.playerState === 'number') {
+            setEmbedTimerRunning(msg.info.playerState === 1);
+          }
+        }
+      } catch {
+        // Ignore unrelated frames
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [isGenericEmbed, ytApiFallback]);
+
+  useEffect(() => {
+    if ((!isGenericEmbed && !ytApiFallback) || !embedTimerRunning) return;
+    const interval = window.setInterval(() => {
+      setCurrentTime((t) => t + 0.1);
+    }, 100);
+    return () => window.clearInterval(interval);
+  }, [isGenericEmbed, ytApiFallback, embedTimerRunning]);
+
+  // Load & parse SRT/WebVTT subtitle cues whenever activeTrackId changes
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadCues() {
+      if (activeTrackId === 'off') {
+        setParsedCues([]);
+        return;
+      }
+      const track: SubtitleTrack | undefined = video.subtitles.find(
+        (s) => s.id === activeTrackId
+      );
+      if (!track) {
+        setParsedCues([]);
+        return;
+      }
+
+      if (track.content) {
+        setParsedCues(parseSubtitleCues(track.content));
+        return;
+      }
+
+      if (track.url) {
+        try {
+          const cues = await contentService.fetchSubtitleCues(track.url);
+          if (!cancelled) {
+            setParsedCues(cues);
+          }
+        } catch {
+          if (!cancelled) setParsedCues([]);
+        }
+      }
+    }
+
+    loadCues();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTrackId, video.subtitles]);
+
+  // Active cue text for official-style subtitle overlay (handles exact handoffs & stacked cues)
+  const effectiveSubTime = currentTime + subTimeOffset;
+  const activeSubtitleText = useMemo(() => {
+    if (activeTrackId === 'off' || parsedCues.length === 0) return '';
+    const matches = parsedCues.filter(
+      (cue) => effectiveSubTime >= cue.start && effectiveSubTime < cue.end
+    );
+    if (matches.length === 0) return '';
+    return Array.from(new Set(matches.map((m) => m.text))).join('\n');
+  }, [activeTrackId, parsedCues, effectiveSubTime]);
+
+  // Compute inline style for customizable subtitle box
+  const subtitleBoxStyle = useMemo<React.CSSProperties>(() => {
+    let backgroundColor = 'transparent';
+    if (subStyle.bgPreset === 'dark') {
+      backgroundColor = `rgba(8, 8, 8, ${subStyle.bgOpacity})`;
+    } else if (subStyle.bgPreset === 'solid') {
+      backgroundColor = `rgba(0, 0, 0, ${Math.max(0.85, subStyle.bgOpacity)})`;
+    } else if (subStyle.bgPreset === 'purple') {
+      backgroundColor = `rgba(34, 16, 63, ${subStyle.bgOpacity})`;
+    }
+
+    return {
+      color: `rgba(255, 255, 255, ${subStyle.textOpacity})`,
+      backgroundColor,
+      textShadow:
+        subStyle.bgPreset === 'none' || subStyle.bgOpacity < 0.35
+          ? '0 2px 6px rgba(0, 0, 0, 0.98), 0 0 3px rgba(0, 0, 0, 0.95)'
+          : '0 1px 2px rgba(0, 0, 0, 0.7)',
+    };
+  }, [subStyle]);
+
+  const revealControls = useCallback(() => {
+    setControlsVisible(true);
+    if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+    idleTimerRef.current = window.setTimeout(() => {
+      if (isPlaying && !openMenu) {
+        setControlsVisible(false);
+      }
+    }, 2800);
+  }, [isPlaying, openMenu]);
+
+  useEffect(() => {
+    revealControls();
+    return () => {
+      if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+    };
+  }, [revealControls]);
+
+  // Setup HTML5 video source (MP4 or HLS via hls.js)
+  useEffect(() => {
+    if (isEmbed) return;
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    setMediaError(null);
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    const isHls =
+      video.sourceType === 'hls' || video.videoUrl.toLowerCase().includes('.m3u8');
+
+    if (isHls) {
+      if (Hls.isSupported()) {
+        const hls = new Hls({ enableWorker: true });
+        hlsRef.current = hls;
+        hls.loadSource(video.videoUrl);
+        hls.attachMedia(videoEl);
+        hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+          const levels = data.levels ?? hls.levels ?? [];
+          const mapped = levels
+            .map((lvl, idx) => ({
+              idx,
+              height: lvl.height || 0,
+              bitrate: lvl.bitrate || 0,
+            }))
+            .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+
+          const deduped: typeof mapped = [];
+          const seenHeights = new Set<number>();
+          for (const item of mapped) {
+            if (item.height > 0 && seenHeights.has(item.height)) continue;
+            if (item.height > 0) seenHeights.add(item.height);
+            deduped.push(item);
+          }
+
+          const options: QualityOption[] = [
+            {
+              id: 'auto',
+              label: copy.qualityAuto,
+              shortLabel: copy.qualityAuto,
+              hlsLevel: -1,
+            },
+            ...deduped.map((item) => {
+              const meta = formatResolutionMeta(item.height, item.bitrate);
+              return {
+                id: String(item.idx),
+                label: meta.label,
+                shortLabel: meta.shortLabel,
+                hlsLevel: item.idx,
+              };
+            }),
+          ];
+          setQualityOptions(options);
+        });
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+          const lvl = hls.levels[data.level];
+          if (lvl) {
+            setActualQualityLabel(formatResolutionMeta(lvl.height || 0, lvl.bitrate || 0).shortLabel);
+          }
+        });
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (data.fatal) {
+            setMediaError('Unable to load HLS stream. Check the stream URL or CORS settings.');
+          }
+        });
+      } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+        videoEl.src = video.videoUrl;
+      } else {
+        setMediaError('HLS playback is not supported in this browser.');
+      }
+    } else {
+      videoEl.src = video.videoUrl;
+    }
+
+    return () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [isEmbed, video.id, video.sourceType, video.videoUrl, copy.qualityAuto]);
+
+  // Ensure native HTML5 <track> stays disabled so custom styled subtitle overlay renders without duplication
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !el.textTracks) return;
+    for (let i = 0; i < el.textTracks.length; i++) {
+      el.textTracks[i].mode = 'disabled';
+    }
+  }, [video.id, activeTrackId]);
+
+  // Resume playback from LocalStorage + autoplay safely for MP4/HLS
+  const handleLoadedMetadata = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    setDuration(el.duration || video.durationSeconds || 0);
+    el.volume = volume;
+    el.muted = isMuted;
+    el.playbackRate = playbackRate;
+
+    const isHls =
+      video.sourceType === 'hls' || video.videoUrl.toLowerCase().includes('.m3u8');
+    if (!isHls && el.videoHeight > 0) {
+      const meta = formatResolutionMeta(el.videoHeight);
+      setQualityOptions([
+        {
+          id: 'source',
+          label: `${meta.label} (${copy.qualitySource})`,
+          shortLabel: meta.shortLabel,
+        },
+      ]);
+      setActiveQualityId('source');
+      setActualQualityLabel(meta.shortLabel);
+    }
+
+    const saved = contentService.getWatchProgress(video.id);
+    if (saved && saved.currentTime > 2 && saved.currentTime < (el.duration || saved.duration) - 2) {
+      el.currentTime = saved.currentTime;
+      setCurrentTime(saved.currentTime);
+      setResumedBanner(saved.currentTime);
+      window.setTimeout(() => setResumedBanner(null), 6000);
+    }
+
+    el.play().catch(() => {
+      setIsPlaying(false);
+    });
+  };
+
+  // Persist watch progress to LocalStorage (works for both MP4/HLS and YouTube)
+  const persistProgress = useCallback(() => {
+    if (isYouTube && ytPlayerRef.current && ytReady) {
+      try {
+        const t = ytPlayerRef.current.getCurrentTime();
+        const d = ytPlayerRef.current.getDuration() || duration;
+        if (Number.isFinite(t) && Number.isFinite(d) && d > 0) {
+          contentService.saveWatchProgress(video.id, t, d);
+          onProgressUpdated();
+        }
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const el = videoRef.current;
+    if (!el || isEmbed) return;
+    contentService.saveWatchProgress(video.id, el.currentTime, el.duration || duration);
+    onProgressUpdated();
+  }, [video.id, duration, isEmbed, isYouTube, ytReady, onProgressUpdated]);
+
+  useEffect(() => {
+    if (isGenericEmbed) return;
+    const interval = window.setInterval(persistProgress, 2500);
+    return () => {
+      window.clearInterval(interval);
+      persistProgress();
+    };
+  }, [isGenericEmbed, persistProgress]);
+
+  const togglePlay = useCallback(() => {
+    if (isYouTube) {
+      const player = ytPlayerRef.current;
+      if (!player || !ytReady) return;
+      try {
+        const state = player.getPlayerState();
+        if (state === 1) {
+          player.pauseVideo();
+          persistProgress();
+        } else {
+          setIsBuffering(true);
+          player.playVideo();
+          window.setTimeout(() => {
+            try {
+              if (ytPlayerRef.current && ytPlayerRef.current.getPlayerState() !== 3) {
+                setIsBuffering(false);
+              }
+            } catch {
+              setIsBuffering(false);
+            }
+          }, 1500);
+        }
+      } catch {
+        setIsBuffering(false);
+      }
+      revealControls();
+      return;
+    }
+
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.paused) {
+      el.play().catch(() => undefined);
+    } else {
+      el.pause();
+      persistProgress();
+    }
+    revealControls();
+  }, [isYouTube, ytReady, persistProgress, revealControls]);
+
+  const seekToTime = useCallback(
+    (nextSeconds: number) => {
+      const clamped = Math.min(duration || nextSeconds, Math.max(0, nextSeconds));
+      setCurrentTime(clamped);
+
+      if (isYouTube && ytPlayerRef.current && ytReady) {
+        try {
+          ytPlayerRef.current.seekTo(clamped, true);
+        } catch {
+          // Ignore
+        }
+        revealControls();
+        return;
+      }
+
+      if (videoRef.current) {
+        videoRef.current.currentTime = clamped;
+      }
+      revealControls();
+    },
+    [duration, isYouTube, ytReady, revealControls]
+  );
+
+  const seekBy = useCallback(
+    (deltaSeconds: number) => {
+      let baseTime = currentTime;
+      if (isYouTube && ytPlayerRef.current && ytReady) {
+        try {
+          baseTime = ytPlayerRef.current.getCurrentTime();
+        } catch {
+          baseTime = currentTime;
+        }
+      } else if (videoRef.current) {
+        baseTime = videoRef.current.currentTime;
+      }
+      seekToTime(baseTime + deltaSeconds);
+    },
+    [currentTime, isYouTube, ytReady, seekToTime]
+  );
+
+  const toggleMute = useCallback(() => {
+    if (isYouTube && ytPlayerRef.current && ytReady) {
+      try {
+        const nextMuted = !isMuted;
+        if (nextMuted) {
+          ytPlayerRef.current.mute();
+        } else {
+          ytPlayerRef.current.unMute();
+          if (volume === 0) {
+            setVolume(0.9);
+            ytPlayerRef.current.setVolume(90);
+          }
+        }
+        setIsMuted(nextMuted);
+      } catch {
+        // Ignore
+      }
+      revealControls();
+      return;
+    }
+
+    const el = videoRef.current;
+    if (!el) return;
+    const nextMuted = !el.muted;
+    el.muted = nextMuted;
+    setIsMuted(nextMuted);
+    revealControls();
+  }, [isMuted, isYouTube, ytReady, volume, revealControls]);
+
+  const handleVolumeChange = (val: number) => {
+    setVolume(val);
+    const muted = val === 0;
+    setIsMuted(muted);
+
+    if (isYouTube && ytPlayerRef.current && ytReady) {
+      try {
+        ytPlayerRef.current.setVolume(Math.round(val * 100));
+        if (muted) {
+          ytPlayerRef.current.mute();
+        } else {
+          ytPlayerRef.current.unMute();
+        }
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const el = videoRef.current;
+    if (!el) return;
+    el.volume = val;
+    el.muted = muted;
+  };
+
+  const handleSpeedChange = (rate: number) => {
+    setPlaybackRate(rate);
+    if (isYouTube && ytPlayerRef.current && ytReady) {
+      try {
+        ytPlayerRef.current.setPlaybackRate(rate);
+      } catch {
+        // Ignore
+      }
+    } else if (videoRef.current) {
+      videoRef.current.playbackRate = rate;
+    }
+    setOpenMenu(null);
+  };
+
+  const handleQualityChange = (option: QualityOption) => {
+    setActiveQualityId(option.id);
+    if (isYouTube && ytPlayerRef.current && ytReady && option.ytQuality) {
+      try {
+        ytPlayerRef.current.setPlaybackQuality?.(option.ytQuality);
+      } catch {
+        // Ignore
+      }
+    } else if (hlsRef.current && typeof option.hlsLevel === 'number') {
+      hlsRef.current.currentLevel = option.hlsLevel;
+    }
+    setOpenMenu(null);
+  };
+
+  const toggleFullscreen = useCallback(async () => {
+    const container = containerRef.current;
+    if (!container) return;
+    try {
+      if (!document.fullscreenElement) {
+        await container.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial
+    }
+  }, []);
+
+  const togglePip = async () => {
+    const el = videoRef.current;
+    if (!el || !pipSupported) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else {
+        await el.requestPictureInPicture();
+      }
+    } catch {
+      // Ignore PiP errors
+    }
+  };
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Keyboard shortcuts (unified across MP4/HLS and YouTube)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (openMenu) {
+          setOpenMenu(null);
+        } else if (!document.fullscreenElement) {
+          persistProgress();
+          onBack();
+        }
+        return;
+      }
+      if (isGenericEmbed || ytApiFallback) return;
+      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        seekBy(-10);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        seekBy(10);
+      } else if (e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        toggleMute();
+      } else if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.key.toLowerCase() === 'c' && video.subtitles.length > 0) {
+        e.preventDefault();
+        setActiveTrackId((prev) => (prev === 'off' ? initialTrackId : 'off'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isGenericEmbed,
+    ytApiFallback,
+    openMenu,
+    onBack,
+    persistProgress,
+    seekBy,
+    toggleFullscreen,
+    toggleMute,
+    togglePlay,
+    video.subtitles.length,
+    initialTrackId,
+  ]);
+
+  const progressPercent = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const bufferedPercent = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
+
+  // Reusable Subtitle Track Menu + Appearance Popover
+  const renderSubtitleControls = () => (
+    <>
+      {/* Subtitle Track Selector */}
+      <div className="relative">
+        <button
+          type="button"
+          onClick={() =>
+            setOpenMenu((prev) => (prev === 'subtitles' ? null : 'subtitles'))
+          }
+          className={`inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded text-xs font-medium transition-colors ${
+            activeTrackId !== 'off'
+              ? 'text-white bg-[#8B5CF6]/25 border border-[#8B5CF6]/60'
+              : 'text-[#B3B3B3] hover:text-white border border-transparent'
+          }`}
+        >
+          <Captions className="w-4 h-4 shrink-0" />
+          <span className="hidden sm:inline max-w-[120px] truncate">
+            {video.subtitles.length === 0
+              ? copy.noSubtitlesAvailable
+              : activeTrackId === 'off'
+                ? copy.subtitleOff
+                : video.subtitles.find((s) => s.id === activeTrackId)?.label ??
+                  copy.subtitles}
+          </span>
+        </button>
+
+        {openMenu === 'subtitles' && (
+          <div className="absolute bottom-11 right-0 w-48 sm:w-52 max-w-[calc(100vw-1.5rem)] bg-[#181818] border border-white/15 rounded shadow-2xl py-1 z-40">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTrackId('off');
+                setOpenMenu(null);
+              }}
+              className={`w-full text-left px-3 py-2 text-xs transition-colors ${
+                activeTrackId === 'off'
+                  ? 'text-[#8B5CF6] font-semibold bg-white/5'
+                  : 'text-[#B3B3B3] hover:text-white hover:bg-white/5'
+              }`}
+            >
+              {copy.subtitleOff}
+            </button>
+            {video.subtitles.map((track) => (
+              <button
+                key={track.id}
+                type="button"
+                onClick={() => {
+                  setActiveTrackId(track.id);
+                  setOpenMenu(null);
+                }}
+                className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between transition-colors ${
+                  activeTrackId === track.id
+                    ? 'text-[#8B5CF6] font-semibold bg-white/5'
+                    : 'text-[#B3B3B3] hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <span>{track.label}</span>
+                <span className="text-[10px] uppercase opacity-70">{track.format}</span>
+              </button>
+            ))}
+
+            {video.subtitles.length > 0 && (
+              <div className="border-t border-white/10 mt-1 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu('subtitleStyle')}
+                  className="w-full text-left px-3 py-2 text-xs text-white/90 hover:text-[#8B5CF6] hover:bg-white/5 flex items-center gap-2 transition-colors"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>{copy.subtitleSettings}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Subtitle Appearance Customizer Button */}
+      {video.subtitles.length > 0 && (
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() =>
+              setOpenMenu((prev) => (prev === 'subtitleStyle' ? null : 'subtitleStyle'))
+            }
+            aria-label={copy.subtitleSettings}
+            title={copy.subtitleSettings}
+            className={`p-1.5 sm:p-2 rounded transition-colors ${
+              openMenu === 'subtitleStyle'
+                ? 'text-[#8B5CF6] bg-[#8B5CF6]/15'
+                : 'text-[#B3B3B3] hover:text-white'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+          </button>
+
+          {openMenu === 'subtitleStyle' && (
+            <div className="fixed inset-x-3 bottom-20 max-h-[70vh] overflow-y-auto sm:inset-x-auto sm:max-h-[80vh] sm:absolute sm:bottom-11 sm:right-0 sm:w-80 bg-[#181818] border border-white/15 rounded-md shadow-2xl p-4 space-y-4 z-40">
+              <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                <span className="text-xs font-semibold text-white">
+                  {copy.subtitleSettings}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubStyle(DEFAULT_SUBTITLE_STYLE);
+                    setSubTimeOffset(0);
+                  }}
+                  className="text-[11px] text-[#8B5CF6] hover:text-white transition-colors"
+                >
+                  {copy.resetStyle}
+                </button>
+              </div>
+
+              {/* Font Size */}
+              <div className="space-y-1.5">
+                <span className="block text-[11px] text-[#B3B3B3]">
+                  {copy.subtitleSize}
+                </span>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(['sm', 'md', 'lg', 'xl'] as const).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => setSubStyle({ ...subStyle, fontSize: sz })}
+                      className={`py-1.5 text-xs font-medium rounded uppercase transition-colors ${
+                        subStyle.fontSize === sz
+                          ? 'bg-[#8B5CF6] text-white'
+                          : 'bg-[#141414] text-[#B3B3B3] hover:text-white border border-white/10'
+                      }`}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Text Opacity */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#B3B3B3]">{copy.subtitleTextOpacity}</span>
+                  <span className="font-mono-tabular text-white">
+                    {Math.round(subStyle.textOpacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.4}
+                  max={1}
+                  step={0.05}
+                  value={subStyle.textOpacity}
+                  onChange={(e) =>
+                    setSubStyle({ ...subStyle, textOpacity: Number(e.target.value) })
+                  }
+                  className="w-full accent-[#8B5CF6] cursor-pointer"
+                />
+              </div>
+
+              {/* Background Style */}
+              <div className="space-y-1.5">
+                <span className="block text-[11px] text-[#B3B3B3]">
+                  {copy.subtitleBackground}
+                </span>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      ['none', copy.bgNone],
+                      ['dark', copy.bgDark],
+                      ['solid', copy.bgSolid],
+                      ['purple', copy.bgPurple],
+                    ] as const
+                  ).map(([preset, label]) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        setSubStyle({
+                          ...subStyle,
+                          bgPreset: preset,
+                          bgOpacity:
+                            preset === 'solid'
+                              ? 1
+                              : preset === 'none'
+                                ? subStyle.bgOpacity
+                                : subStyle.bgOpacity === 0
+                                  ? 0.78
+                                  : subStyle.bgOpacity,
+                        })
+                      }
+                      className={`py-1.5 px-1 text-[11px] font-medium rounded truncate transition-colors ${
+                        subStyle.bgPreset === preset
+                          ? 'bg-[#8B5CF6] text-white'
+                          : 'bg-[#141414] text-[#B3B3B3] hover:text-white border border-white/10'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Background Opacity */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#B3B3B3]">{copy.subtitleBgOpacity}</span>
+                  <span className="font-mono-tabular text-white">
+                    {subStyle.bgPreset === 'none'
+                      ? '0%'
+                      : `${Math.round(subStyle.bgOpacity * 100)}%`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={subStyle.bgPreset === 'none' ? 0 : subStyle.bgOpacity}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setSubStyle({
+                      ...subStyle,
+                      bgPreset:
+                        val === 0
+                          ? 'none'
+                          : subStyle.bgPreset === 'none'
+                            ? 'dark'
+                            : subStyle.bgPreset,
+                      bgOpacity: val,
+                    });
+                  }}
+                  className="w-full accent-[#8B5CF6] cursor-pointer"
+                />
+              </div>
+
+              {/* Fine Timing Offset */}
+              <div className="flex items-center justify-between text-[11px] pt-1 border-t border-white/10">
+                <span className="text-[#B3B3B3]">Sync</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSubTimeOffset((o) => Number((o - 0.5).toFixed(1)))}
+                    className="px-2 py-0.5 bg-[#141414] hover:bg-white/10 border border-white/10 rounded font-mono-tabular text-[#B3B3B3] hover:text-white"
+                  >
+                    -0.5s
+                  </button>
+                  <span className="font-mono-tabular text-white w-10 text-center">
+                    {subTimeOffset > 0 ? `+${subTimeOffset}s` : `${subTimeOffset}s`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSubTimeOffset((o) => Number((o + 0.5).toFixed(1)))}
+                    className="px-2 py-0.5 bg-[#141414] hover:bg-white/10 border border-white/10 rounded font-mono-tabular text-[#B3B3B3] hover:text-white"
+                  >
+                    +0.5s
+                  </button>
+                </div>
+              </div>
+
+              {/* Live Preview Box */}
+              <div className="pt-2 border-t border-white/10 flex justify-center bg-[#080808] rounded p-2.5">
+                <span
+                  className={`font-subtitle px-3 py-1 rounded font-semibold text-center ${FONT_SIZE_CLASSES[subStyle.fontSize]}`}
+                  style={subtitleBoxStyle}
+                >
+                  PRIZE FOR DICE · ตัวอย่างซับ
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  const selectedQualityOption = qualityOptions.find((q) => q.id === activeQualityId);
+  const qualityButtonLabel =
+    activeQualityId === 'auto' && actualQualityLabel
+      ? actualQualityLabel
+      : selectedQualityOption?.shortLabel || actualQualityLabel || copy.qualityAuto;
+
+  const showUnifiedPlayer = !isGenericEmbed && !ytApiFallback;
+
+  return (
+    <div
+      ref={containerRef}
+      onMouseMove={revealControls}
+      onTouchStart={revealControls}
+      className="fixed inset-0 z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none"
+    >
+      {/* Top Bar Overlay: Back to Browse & Title */}
+      <div
+        className={`absolute top-0 inset-x-0 z-30 flex items-center justify-between gap-3 px-3 sm:px-8 py-3 sm:py-5 bg-gradient-to-b from-[#080808]/90 via-[#080808]/50 to-transparent transition-opacity duration-200 ${
+          controlsVisible || !showUnifiedPlayer ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="flex items-center gap-2.5 sm:gap-4 min-w-0">
+          <button
+            type="button"
+            onClick={() => {
+              persistProgress();
+              onBack();
+            }}
+            aria-label={copy.backToBrowse}
+            className="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 bg-[#1C1C1C]/85 hover:bg-[#8B5CF6] text-white text-xs sm:text-sm font-medium rounded border border-white/15 transition-colors whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span className="hidden sm:inline">{copy.backToBrowse}</span>
+          </button>
+
+          <div className="min-w-0">
+            <h1 className="text-xs sm:text-base font-semibold text-white truncate">{title}</h1>
+            <p className="text-[10px] sm:text-[11px] text-[#B3B3B3] truncate">{video.translatorCredit}</p>
+          </div>
+        </div>
+      </div>
+
+      {/* Resume Playback Toast */}
+      {resumedBanner !== null && (
+        <div className="absolute top-16 sm:top-20 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 sm:gap-3 max-w-[calc(100vw-1.5rem)] px-3 sm:px-4 py-1.5 sm:py-2 bg-[#1C1C1C]/95 border border-white/15 rounded text-xs sm:text-sm shadow-xl whitespace-nowrap">
+          <span className="text-[#B3B3B3]">
+            {copy.resumedFrom}{' '}
+            <strong className="font-mono-tabular text-white">
+              {formatTimecode(resumedBanner)}
+            </strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              seekToTime(0);
+              contentService.clearWatchProgress(video.id);
+              onProgressUpdated();
+              setResumedBanner(null);
+            }}
+            className="text-[#8B5CF6] hover:text-white font-semibold transition-colors"
+          >
+            {copy.startOver}
+          </button>
+        </div>
+      )}
+
+      {/* Main Video Surface */}
+      {!showUnifiedPlayer ? (
+        <div className="relative w-full h-full flex flex-col items-center justify-center pt-16 pb-4 px-2 sm:px-8 gap-3">
+          {embedSrc ? (
+            <div className="relative w-full max-w-6xl flex-1 max-h-[78vh] flex items-center justify-center">
+              <iframe
+                ref={iframeRef}
+                src={embedSrc}
+                title={title}
+                onLoad={() => {
+                  try {
+                    iframeRef.current?.contentWindow?.postMessage(
+                      JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
+                      '*'
+                    );
+                  } catch {
+                    // Ignore cross-origin restrictions
+                  }
+                }}
+                className="w-full h-full aspect-video rounded border border-white/10 bg-[#080808]"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                allowFullScreen
+              />
+
+              {activeSubtitleText && (
+                <div className="pointer-events-none absolute inset-x-3 sm:inset-x-6 bottom-6 sm:bottom-10 [@media(max-height:500px)]:bottom-4 z-20 flex justify-center">
+                  <div
+                    className={`font-subtitle max-w-[92vw] sm:max-w-[82vw] lg:max-w-4xl text-center px-3 sm:px-4 py-1 sm:py-1.5 rounded font-semibold whitespace-pre-line shadow-lg ${FONT_SIZE_CLASSES[subStyle.fontSize]}`}
+                    style={subtitleBoxStyle}
+                  >
+                    {activeSubtitleText}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="text-center text-sm text-[#B3B3B3] p-8">
+              Invalid or unsupported embed URL.
+            </div>
+          )}
+
+          {video.subtitles.length > 0 && (
+            <div className="w-full max-w-6xl bg-[#181818] border border-white/10 rounded px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 z-30">
+              <div className="flex items-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setEmbedTimerRunning((r) => !r)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#141414] hover:bg-white/10 border border-white/10 rounded text-white"
+                >
+                  {embedTimerRunning ? (
+                    <Pause className="w-3.5 h-3.5" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copy.subSyncTimer}</span>
+                </button>
+                <span className="font-mono-tabular text-white/90 px-1.5">
+                  {formatTimecode(Math.max(0, effectiveSubTime))}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">{renderSubtitleControls()}</div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div
+          className="relative w-full h-full flex items-center justify-center bg-black"
+          onClick={() => {
+            if (openMenu) {
+              setOpenMenu(null);
+            } else {
+              togglePlay();
+            }
+          }}
+          onDoubleClick={toggleFullscreen}
+        >
+          {isYouTube ? (
+            <>
+              <div className="relative w-full h-full flex items-center justify-center">
+                <div
+                  ref={ytMountRef}
+                  className="w-full h-full max-h-screen aspect-video pointer-events-none"
+                />
+              </div>
+              {/* Transparent click/gesture surface covering YouTube iframe for unified controls & fullscreen */}
+              <div className="absolute inset-0 z-10" />
+            </>
+          ) : (
+            <video
+              ref={videoRef}
+              playsInline
+              poster={video.heroBannerUrl || video.thumbnailUrl}
+              onLoadedMetadata={handleLoadedMetadata}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              onEnded={() => {
+                setIsPlaying(false);
+                persistProgress();
+              }}
+              onTimeUpdate={() => {
+                const el = videoRef.current;
+                if (!el) return;
+                setCurrentTime(el.currentTime);
+                if (el.buffered.length > 0) {
+                  setBufferedEnd(el.buffered.end(el.buffered.length - 1));
+                }
+              }}
+              onError={() =>
+                setMediaError('Unable to play this video source. Please verify the video URL.')
+              }
+              className="w-full h-full max-h-screen object-contain"
+            >
+              {video.subtitles.map((track) => (
+                <track
+                  key={track.id}
+                  kind="subtitles"
+                  srcLang={track.lang}
+                  label={track.label}
+                  src={
+                    track.content
+                      ? `/api/subtitles/${encodeURIComponent(video.id)}/${encodeURIComponent(track.id)}.vtt`
+                      : track.url
+                  }
+                />
+              ))}
+            </video>
+          )}
+
+          {/* Center Play Overlay when Paused (or Loading YT Ready) */}
+          {!isPlaying && !mediaError && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                togglePlay();
+              }}
+              aria-label={copy.play}
+              className="absolute z-20 w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-white/95 hover:bg-white text-[#080808] flex items-center justify-center shadow-2xl transition-transform duration-150 hover:scale-105"
+            >
+              {isBuffering ? (
+                <div className="w-7 h-7 border-2 border-[#080808] border-t-transparent rounded-full animate-spin" />
+              ) : (
+                <Play className="w-8 h-8 fill-[#080808] ml-1" />
+              )}
+            </button>
+          )}
+
+          {/* Media Error Fallback */}
+          {mediaError && (
+            <div className="absolute inset-x-4 max-w-md mx-auto bg-[#1C1C1C] border border-white/15 rounded p-6 text-center space-y-3 z-20">
+              <p className="text-sm text-white font-medium">{mediaError}</p>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onBack();
+                }}
+                className="px-4 py-2 bg-[#8B5CF6] text-white text-xs font-semibold rounded"
+              >
+                {copy.backToBrowse}
+              </button>
+            </div>
+          )}
+
+          {/* Official-Style Synced Subtitle Overlay (MP4, HLS & YouTube) */}
+          {activeSubtitleText && (
+            <div
+              className={`pointer-events-none absolute inset-x-3 sm:inset-x-6 z-20 flex justify-center transition-[bottom] duration-200 ${
+                controlsVisible
+                  ? 'bottom-20 sm:bottom-24 [@media(max-height:500px)]:bottom-16'
+                  : 'bottom-6 sm:bottom-10 [@media(max-height:500px)]:bottom-4'
+              }`}
+            >
+              <div
+                className={`font-subtitle max-w-[92vw] sm:max-w-[82vw] lg:max-w-4xl text-center px-3 sm:px-4 py-1 sm:py-1.5 rounded font-semibold whitespace-pre-line shadow-lg ${FONT_SIZE_CLASSES[subStyle.fontSize]}`}
+                style={subtitleBoxStyle}
+              >
+                {activeSubtitleText}
+              </div>
+            </div>
+          )}
+
+          {/* Bottom Controls Bar */}
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`absolute bottom-0 inset-x-0 z-30 px-2.5 sm:px-8 pt-8 pb-3 sm:pb-6 bg-gradient-to-t from-[#080808]/95 via-[#080808]/70 to-transparent transition-opacity duration-200 ${
+              controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            {/* Seek Bar */}
+            <div className="relative flex items-center gap-3 mb-2.5 sm:mb-3">
+              <div className="relative w-full h-1.5 bg-white/25 rounded-full overflow-hidden">
+                <div
+                  className="absolute inset-y-0 left-0 bg-white/35"
+                  style={{ width: `${bufferedPercent}%` }}
+                />
+                <div
+                  className="absolute inset-y-0 left-0 bg-[#8B5CF6]"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={duration || 100}
+                step={0.1}
+                value={currentTime}
+                aria-label="Seek video position"
+                onChange={(e) => seekToTime(Number(e.target.value))}
+                className="absolute inset-0 w-full h-6 -top-2 opacity-0 cursor-pointer"
+              />
+            </div>
+
+            {/* Control Buttons Row */}
+            <div className="flex items-center justify-between gap-1 sm:gap-4">
+              {/* Left Controls */}
+              <div className="flex items-center gap-0.5 sm:gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  aria-label={isPlaying ? 'Pause' : 'Play'}
+                  className="p-1.5 sm:p-2 hover:text-[#8B5CF6] transition-colors shrink-0"
+                >
+                  {isPlaying ? (
+                    <Pause className="w-5 h-5 fill-current" />
+                  ) : (
+                    <Play className="w-5 h-5 fill-current" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => seekBy(-10)}
+                  aria-label="Rewind 10 seconds"
+                  className="hidden sm:inline-flex p-2 hover:text-[#8B5CF6] transition-colors"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => seekBy(10)}
+                  aria-label="Forward 10 seconds"
+                  className="hidden sm:inline-flex p-2 hover:text-[#8B5CF6] transition-colors"
+                >
+                  <RotateCw className="w-4 h-4" />
+                </button>
+
+                {/* Volume */}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={toggleMute}
+                    aria-label={isMuted ? 'Unmute' : 'Mute'}
+                    className="p-1.5 sm:p-2 hover:text-[#8B5CF6] transition-colors"
+                  >
+                    {isMuted || volume === 0 ? (
+                      <VolumeX className="w-5 h-5" />
+                    ) : (
+                      <Volume2 className="w-5 h-5" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={isMuted ? 0 : volume}
+                    onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                    aria-label="Volume"
+                    className="hidden sm:block w-20 accent-[#8B5CF6] cursor-pointer"
+                  />
+                </div>
+
+                {/* Timecode */}
+                <span className="text-[11px] sm:text-sm font-mono-tabular text-white/90 ml-0.5 sm:ml-1 whitespace-nowrap">
+                  {formatTimecode(currentTime)}
+                  <span className="hidden md:inline text-[#B3B3B3]">
+                    {' '}
+                    / {formatTimecode(duration)}
+                  </span>
+                </span>
+              </div>
+
+              {/* Right Controls */}
+              <div className="relative flex items-center gap-0.5 sm:gap-2 shrink-0">
+                {renderSubtitleControls()}
+
+                {/* Video Quality / Resolution */}
+                {qualityOptions.length > 0 && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenMenu((prev) => (prev === 'quality' ? null : 'quality'))
+                      }
+                      aria-label={copy.quality}
+                      title={copy.quality}
+                      className={`inline-flex items-center gap-1 px-1.5 sm:px-2.5 py-1.5 rounded text-[11px] sm:text-xs font-mono-tabular transition-colors ${
+                        openMenu === 'quality'
+                          ? 'text-[#8B5CF6] bg-[#8B5CF6]/15'
+                          : 'text-[#B3B3B3] hover:text-white'
+                      }`}
+                    >
+                      <Settings className="w-4 h-4 shrink-0" />
+                      <span>{qualityButtonLabel}</span>
+                    </button>
+
+                    {openMenu === 'quality' && (
+                      <div className="absolute bottom-11 right-0 w-44 max-w-[calc(100vw-1.5rem)] bg-[#181818] border border-white/15 rounded shadow-2xl py-1 z-40">
+                        <div className="px-3 py-1.5 text-[11px] font-semibold text-[#B3B3B3] border-b border-white/10">
+                          {copy.quality}
+                        </div>
+                        {qualityOptions.map((opt) => {
+                          const isSelected = activeQualityId === opt.id;
+                          const displayLabel =
+                            opt.id === 'auto' && actualQualityLabel
+                              ? `${opt.label} (${actualQualityLabel})`
+                              : opt.label;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => handleQualityChange(opt)}
+                              className={`w-full text-left px-3 py-1.5 text-xs flex items-center justify-between gap-2 transition-colors ${
+                                isSelected
+                                  ? 'text-[#8B5CF6] font-semibold bg-white/5'
+                                  : 'text-[#B3B3B3] hover:text-white hover:bg-white/5'
+                              }`}
+                            >
+                              <span className="truncate">{displayLabel}</span>
+                              {isSelected && (
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full bg-[#8B5CF6] shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Playback Speed */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOpenMenu((prev) => (prev === 'speed' ? null : 'speed'))
+                    }
+                    aria-label={copy.speed}
+                    className="inline-flex items-center gap-1 px-1.5 sm:px-2.5 py-1.5 rounded text-[11px] sm:text-xs font-mono-tabular text-[#B3B3B3] hover:text-white transition-colors"
+                  >
+                    <Gauge className="w-4 h-4 shrink-0" />
+                    <span>{playbackRate}x</span>
+                  </button>
+
+                  {openMenu === 'speed' && (
+                    <div className="absolute bottom-11 right-0 w-28 max-w-[calc(100vw-1.5rem)] bg-[#181818] border border-white/15 rounded shadow-2xl py-1 z-40">
+                      {PLAYBACK_RATES.map((rate) => (
+                        <button
+                          key={rate}
+                          type="button"
+                          onClick={() => handleSpeedChange(rate)}
+                          className={`w-full text-left px-3 py-1.5 text-xs font-mono-tabular transition-colors ${
+                            playbackRate === rate
+                              ? 'text-[#8B5CF6] font-semibold bg-white/5'
+                              : 'text-[#B3B3B3] hover:text-white hover:bg-white/5'
+                          }`}
+                        >
+                          {rate}x
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Picture-in-Picture (MP4/HLS) */}
+                {pipSupported && (
+                  <button
+                    type="button"
+                    onClick={togglePip}
+                    aria-label="Picture in Picture"
+                    className="p-1.5 sm:p-2 text-[#B3B3B3] hover:text-white transition-colors"
+                  >
+                    <PictureInPicture2 className="w-4 h-4" />
+                  </button>
+                )}
+
+                {/* Fullscreen (includes Subtitle Overlay!) */}
+                <button
+                  type="button"
+                  onClick={toggleFullscreen}
+                  aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                  className="p-1.5 sm:p-2 text-[#B3B3B3] hover:text-white transition-colors"
+                >
+                  {isFullscreen ? (
+                    <Minimize className="w-5 h-5" />
+                  ) : (
+                    <Maximize className="w-5 h-5" />
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
