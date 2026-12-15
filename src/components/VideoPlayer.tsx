@@ -10,6 +10,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Scan,
   Settings,
   SlidersHorizontal,
   Volume2,
@@ -260,6 +261,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const hlsRef = useRef<Hls | null>(null);
   const idleTimerRef = useRef<number | null>(null);
   const isSeekingRef = useRef(false);
+  const lastPointerTypeRef = useRef<string>('mouse');
 
   const copy = getCopy(uiLang);
   const title = uiLang === 'th' && video.titleTh ? video.titleTh : video.title;
@@ -284,6 +286,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isRotatedFullscreen, setIsRotatedFullscreen] = useState(false);
+  const [fillScreen, setFillScreen] = useState(false);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? window.innerHeight : 720,
+  }));
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
     height: typeof window !== 'undefined' ? window.innerHeight : 720,
@@ -412,6 +419,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setQualityOptions([]);
   }, [video.id]);
 
+  // Keep exact visible viewport dimensions synced (handles Safari / Chrome mobile bar transitions)
+  useEffect(() => {
+    const syncViewport = () => {
+      const vv = window.visualViewport;
+      const width = Math.round(vv?.width ?? window.innerWidth);
+      const height = Math.round(vv?.height ?? window.innerHeight);
+      if (width > 0 && height > 0) {
+        setViewportSize({ width, height });
+      }
+    };
+    syncViewport();
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
+    window.visualViewport?.addEventListener('resize', syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+      window.visualViewport?.removeEventListener('resize', syncViewport);
+    };
+  }, []);
+
   // Measure video stage local box (clientWidth/clientHeight remain pre-transform even when CSS-rotated 90deg)
   useEffect(() => {
     const updateStageSize = () => {
@@ -438,22 +466,43 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       observer?.disconnect();
       window.removeEventListener('resize', updateStageSize);
     };
-  }, [isRotatedFullscreen, isFullscreen, isYouTube]);
+  }, [isRotatedFullscreen, isFullscreen, isYouTube, viewportSize]);
 
   const ytScaleLayout = useMemo(() => {
-    if (!isYouTube || activeQualityId === 'auto') return null;
-    const meta = YT_QUALITY_META[activeQualityId];
-    if (!meta || stageSize.width <= 0 || stageSize.height <= 0) return null;
+    if (!isYouTube) return null;
+    if (activeQualityId === 'auto' && !fillScreen) return null;
+    if (stageSize.width <= 0 || stageSize.height <= 0) return null;
 
-    const dpr =
-      meta.height < 1080 && typeof window !== 'undefined'
-        ? Math.min(2, window.devicePixelRatio || 1)
-        : 1;
-    const iframeWidth = Math.max(256, Math.round(meta.width / dpr));
-    const iframeHeight = Math.max(144, Math.round(meta.height / dpr));
+    let iframeWidth: number;
+    let iframeHeight: number;
+    if (activeQualityId === 'auto') {
+      iframeWidth = Math.max(1280, Math.round(stageSize.width));
+      iframeHeight = Math.round((iframeWidth * 9) / 16);
+    } else {
+      const meta = YT_QUALITY_META[activeQualityId];
+      if (!meta) return null;
+      const dpr =
+        meta.height < 1080 && typeof window !== 'undefined'
+          ? Math.min(2, window.devicePixelRatio || 1)
+          : 1;
+      iframeWidth = Math.max(256, Math.round(meta.width / dpr));
+      iframeHeight = Math.max(144, Math.round(meta.height / dpr));
+    }
 
     const targetRatio = iframeWidth / iframeHeight;
     const stageRatio = stageSize.width / stageSize.height;
+
+    if (fillScreen) {
+      const scale = Math.max(stageSize.width / iframeWidth, stageSize.height / iframeHeight);
+      return {
+        displayWidth: stageSize.width,
+        displayHeight: stageSize.height,
+        iframeWidth,
+        iframeHeight,
+        scale,
+      };
+    }
+
     const displayWidth =
       stageRatio > targetRatio ? stageSize.height * targetRatio : stageSize.width;
     const displayHeight =
@@ -461,7 +510,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const scale = displayWidth / iframeWidth;
 
     return { displayWidth, displayHeight, iframeWidth, iframeHeight, scale };
-  }, [isYouTube, activeQualityId, stageSize]);
+  }, [isYouTube, activeQualityId, fillScreen, stageSize]);
 
   useEffect(() => {
     activeQualityIdRef.current = activeQualityId;
@@ -1209,6 +1258,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       // Ignore
     }
     setIsRotatedFullscreen(false);
+    setFillScreen(false);
     const doc = document as Document & {
       webkitFullscreenElement?: Element | null;
       webkitExitFullscreen?: () => Promise<void> | void;
@@ -1224,12 +1274,35 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, []);
 
+  const tryLockLandscape = useCallback(async (): Promise<boolean> => {
+    const orientation = screen.orientation as ScreenOrientation & {
+      lock?: (orientation: string) => Promise<void>;
+    };
+    if (!orientation?.lock) return false;
+    try {
+      await orientation.lock('landscape');
+      return true;
+    } catch {
+      // Android Chrome sometimes needs one animation frame / ~120ms for fullscreen transition to settle
+      await new Promise((r) => window.setTimeout(r, 120));
+      try {
+        await orientation.lock('landscape');
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }, []);
+
   const toggleFullscreen = useCallback(async () => {
     const container = containerRef.current as
       | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
       | null;
     if (!container) return;
 
+    const docEl = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
     const doc = document as Document & {
       webkitFullscreenElement?: Element | null;
     };
@@ -1247,40 +1320,39 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const inPortrait = window.innerHeight > window.innerWidth;
 
     let enteredNativeFs = false;
+    const fsOptions: FullscreenOptions = { navigationUI: 'hide' };
     try {
       if (container.requestFullscreen) {
-        await container.requestFullscreen();
+        await container.requestFullscreen(fsOptions);
         enteredNativeFs = true;
       } else if (container.webkitRequestFullscreen) {
         await container.webkitRequestFullscreen();
         enteredNativeFs = true;
       }
     } catch {
-      enteredNativeFs = false;
+      try {
+        if (docEl.requestFullscreen) {
+          await docEl.requestFullscreen(fsOptions);
+          enteredNativeFs = true;
+        } else if (docEl.webkitRequestFullscreen) {
+          await docEl.webkitRequestFullscreen();
+          enteredNativeFs = true;
+        }
+      } catch {
+        enteredNativeFs = false;
+      }
     }
 
     if (mobile) {
-      let lockedOrientation = false;
-      if (enteredNativeFs) {
-        try {
-          const orientation = screen.orientation as ScreenOrientation & {
-            lock?: (orientation: string) => Promise<void>;
-          };
-          if (orientation?.lock) {
-            await orientation.lock('landscape');
-            lockedOrientation = true;
-          }
-        } catch {
-          lockedOrientation = false;
-        }
-      }
-
-      // iOS Safari & browsers without orientation.lock: flip player 90deg into true landscape fullscreen
-      if (!lockedOrientation && (window.innerHeight > window.innerWidth || inPortrait)) {
+      const lockedOrientation = enteredNativeFs ? await tryLockLandscape() : false;
+      if (lockedOrientation) {
+        setIsRotatedFullscreen(false);
+      } else if (window.innerHeight > window.innerWidth || inPortrait) {
+        // Fallback for iOS Safari / restricted mobile frames: rotate entire player 90deg edge-to-edge
         setIsRotatedFullscreen(true);
       }
     }
-  }, [isRotatedFullscreen, exitAllFullscreen]);
+  }, [isRotatedFullscreen, exitAllFullscreen, tryLockLandscape]);
 
   const togglePip = async () => {
     const el = videoRef.current;
@@ -1301,7 +1373,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const onFsChange = () => {
       const fsActive = Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
       setIsFullscreen(fsActive);
-      if (!fsActive) {
+      if (fsActive) {
+        const mobile =
+          window.matchMedia('(pointer: coarse)').matches ||
+          /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+          window.innerWidth < 1024;
+        if (mobile && window.innerHeight > window.innerWidth) {
+          void tryLockLandscape().then((locked) => {
+            if (locked) {
+              setIsRotatedFullscreen(false);
+            }
+          });
+        }
+      } else {
+        setIsRotatedFullscreen(false);
         try {
           screen.orientation?.unlock?.();
         } catch {
@@ -1324,7 +1409,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       window.removeEventListener('resize', onResizeOrOrientation);
       window.removeEventListener('orientationchange', onResizeOrOrientation);
     };
-  }, [isRotatedFullscreen]);
+  }, [isRotatedFullscreen, tryLockLandscape]);
 
   // Unlock orientation cleanly if user navigates away while fullscreen
   useEffect(() => {
@@ -1692,16 +1777,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     <div
       ref={containerRef}
       onMouseMove={revealControls}
-      onTouchStart={revealControls}
+      style={
+        isRotatedFullscreen
+          ? {
+              width: `${viewportSize.height}px`,
+              height: `${viewportSize.width}px`,
+            }
+          : undefined
+      }
       className={
         isRotatedFullscreen
-          ? 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 w-[100dvh] h-[100vw] z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none'
+          ? 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none'
           : 'fixed inset-0 z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none'
       }
     >
       {/* Top Bar Overlay: Back to Browse & Title */}
       <div
-        className={`absolute top-0 inset-x-0 z-30 flex items-center justify-between gap-3 px-3 sm:px-8 py-3 sm:py-5 bg-gradient-to-b from-[#080808]/90 via-[#080808]/50 to-transparent transition-opacity duration-200 ${
+        className={`absolute top-0 inset-x-0 z-30 flex items-center justify-between gap-3 px-4 sm:px-8 py-3 sm:py-5 bg-gradient-to-b from-[#080808]/90 via-[#080808]/50 to-transparent transition-opacity duration-200 ${
           controlsVisible || !showUnifiedPlayer ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
@@ -1818,10 +1910,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ) : (
         <div
           ref={stageRef}
-          className="relative w-full h-full flex items-center justify-center bg-black"
+          className="relative w-full h-full flex items-center justify-center bg-black overflow-hidden"
+          onPointerDown={(e) => {
+            lastPointerTypeRef.current = e.pointerType || 'mouse';
+          }}
           onClick={() => {
             if (openMenu) {
               setOpenMenu(null);
+              return;
+            }
+            if (lastPointerTypeRef.current === 'touch') {
+              if (controlsVisible) {
+                setControlsVisible(false);
+              } else {
+                revealControls();
+              }
             } else {
               togglePlay();
             }
@@ -1846,7 +1949,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   className={
                     ytScaleLayout
                       ? 'pointer-events-none shrink-0'
-                      : 'w-full h-full max-h-screen aspect-video pointer-events-none'
+                      : 'w-full h-full max-h-full aspect-video pointer-events-none'
                   }
                   style={
                     ytScaleLayout
@@ -1886,7 +1989,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onError={() =>
                 setMediaError('Unable to play this video source. Please verify the video URL.')
               }
-              className="w-full h-full max-h-screen object-contain"
+              className={`w-full h-full max-h-full ${
+                fillScreen ? 'object-cover' : 'object-contain'
+              }`}
             >
               {video.subtitles.map((track) => (
                 <track
@@ -1965,7 +2070,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           {/* Bottom Controls Bar */}
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`absolute bottom-0 inset-x-0 z-30 px-2.5 sm:px-8 pt-8 pb-3 sm:pb-6 bg-gradient-to-t from-[#080808]/95 via-[#080808]/70 to-transparent transition-opacity duration-200 ${
+            onTouchStart={revealControls}
+            className={`absolute bottom-0 inset-x-0 z-30 px-3 sm:px-8 pt-8 pb-3 sm:pb-6 bg-gradient-to-t from-[#080808]/95 via-[#080808]/70 to-transparent transition-opacity duration-200 ${
               controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
@@ -2183,6 +2289,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   )}
                 </div>
 
+                {/* Edge-to-Edge Fill / Fit Toggle (just like YouTube pinch-to-fill) */}
+                {effectiveFullscreen && (
+                  <button
+                    type="button"
+                    onClick={() => setFillScreen((f) => !f)}
+                    aria-label={fillScreen ? copy.fitScreen : copy.fillScreen}
+                    title={fillScreen ? copy.fitScreen : copy.fillScreen}
+                    className={`p-1.5 sm:p-2 rounded transition-colors ${
+                      fillScreen
+                        ? 'text-[#8B5CF6] bg-[#8B5CF6]/15'
+                        : 'text-[#B3B3B3] hover:text-white'
+                    }`}
+                  >
+                    <Scan className="w-4 h-4" />
+                  </button>
+                )}
+
                 {/* Picture-in-Picture (MP4/HLS) */}
                 {pipSupported && (
                   <button
@@ -2195,7 +2318,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
                 )}
 
-                {/* Fullscreen (auto-rotates to landscape on mobile!) */}
+                {/* Fullscreen (auto-rotates entire screen to landscape on mobile!) */}
                 <button
                   type="button"
                   onClick={toggleFullscreen}

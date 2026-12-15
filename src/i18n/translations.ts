@@ -63,6 +63,8 @@ export const UI_COPY = {
     qualityAuto: 'Auto',
     qualitySource: 'Original',
     qualityPlaying: 'Playing',
+    fillScreen: 'Fill screen',
+    fitScreen: 'Fit screen',
   },
   th: {
     navHome: 'หน้าแรก',
@@ -126,6 +128,8 @@ export const UI_COPY = {
     qualityAuto: 'อัตโนมัติ',
     qualitySource: 'ต้นฉบับ',
     qualityPlaying: 'กำลังเล่น',
+    fillScreen: 'ขยายเต็มตา',
+    fitScreen: 'พอดีจอ',
   },
 } as const;
 
