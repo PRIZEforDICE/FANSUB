@@ -40,6 +40,7 @@ interface YTPlayerInstance {
   unMute: () => void;
   isMuted: () => boolean;
   setPlaybackRate: (rate: number) => void;
+  setSize?: (width: number, height: number) => YTPlayerInstance;
   getAvailableQualityLevels?: () => string[];
   getPlaybackQuality?: () => string;
   setPlaybackQuality?: (suggestedQuality: string) => void;
@@ -207,16 +208,19 @@ interface QualityOption {
   ytQuality?: string;
 }
 
-const YT_QUALITY_META: Record<string, { label: string; shortLabel: string; order: number }> = {
-  highres: { label: '2160p+ (4K+)', shortLabel: '4K+', order: 90 },
-  hd2160: { label: '2160p (4K)', shortLabel: '4K', order: 80 },
-  hd1440: { label: '1440p (2K)', shortLabel: '1440p', order: 70 },
-  hd1080: { label: '1080p (HD)', shortLabel: '1080p', order: 60 },
-  hd720: { label: '720p (HD)', shortLabel: '720p', order: 50 },
-  large: { label: '480p', shortLabel: '480p', order: 40 },
-  medium: { label: '360p', shortLabel: '360p', order: 30 },
-  small: { label: '240p', shortLabel: '240p', order: 20 },
-  tiny: { label: '144p', shortLabel: '144p', order: 10 },
+const YT_QUALITY_META: Record<
+  string,
+  { label: string; shortLabel: string; order: number; width: number; height: number }
+> = {
+  highres: { label: '2160p+ (4K+)', shortLabel: '4K+', order: 90, width: 3840, height: 2160 },
+  hd2160: { label: '2160p (4K)', shortLabel: '4K', order: 80, width: 3840, height: 2160 },
+  hd1440: { label: '1440p (2K)', shortLabel: '1440p', order: 70, width: 2560, height: 1440 },
+  hd1080: { label: '1080p (HD)', shortLabel: '1080p', order: 60, width: 1920, height: 1080 },
+  hd720: { label: '720p (HD)', shortLabel: '720p', order: 50, width: 1280, height: 720 },
+  large: { label: '480p', shortLabel: '480p', order: 40, width: 854, height: 480 },
+  medium: { label: '360p', shortLabel: '360p', order: 30, width: 640, height: 360 },
+  small: { label: '240p', shortLabel: '240p', order: 20, width: 426, height: 240 },
+  tiny: { label: '144p', shortLabel: '144p', order: 10, width: 256, height: 144 },
 };
 
 function formatResolutionMeta(height: number, bitrate = 0): { label: string; shortLabel: string } {
@@ -247,12 +251,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onProgressUpdated,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const seekBarRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const ytMountRef = useRef<HTMLDivElement>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const idleTimerRef = useRef<number | null>(null);
+  const isSeekingRef = useRef(false);
 
   const copy = getCopy(uiLang);
   const title = uiLang === 'th' && video.titleTh ? video.titleTh : video.title;
@@ -276,12 +283,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isRotatedFullscreen, setIsRotatedFullscreen] = useState(false);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? window.innerHeight : 720,
+  }));
   const [controlsVisible, setControlsVisible] = useState(true);
   const [openMenu, setOpenMenu] = useState<
     'subtitles' | 'subtitleStyle' | 'speed' | 'quality' | null
   >(null);
   const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([]);
   const [activeQualityId, setActiveQualityId] = useState<string>('auto');
+  const activeQualityIdRef = useRef<string>('auto');
   const [actualQualityLabel, setActualQualityLabel] = useState<string>('');
   const [resumedBanner, setResumedBanner] = useState<number | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -359,9 +372,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         const rawLevels = player.getAvailableQualityLevels?.() ?? [];
         const knownCodes = rawLevels.filter((q) => q !== 'auto' && Boolean(YT_QUALITY_META[q]));
         const fallbackCodes = ['hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small'];
-        const codesToUse = knownCodes.length > 0 ? knownCodes : fallbackCodes;
+        const codesToUse = Array.from(new Set([...knownCodes, ...fallbackCodes]));
 
-        const sortedCodes = [...new Set(codesToUse)].sort(
+        const sortedCodes = codesToUse.sort(
           (a, b) => (YT_QUALITY_META[b]?.order ?? 0) - (YT_QUALITY_META[a]?.order ?? 0)
         );
 
@@ -398,6 +411,82 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setActualQualityLabel('');
     setQualityOptions([]);
   }, [video.id]);
+
+  // Measure video stage local box (clientWidth/clientHeight remain pre-transform even when CSS-rotated 90deg)
+  useEffect(() => {
+    const updateStageSize = () => {
+      const el = stageRef.current;
+      if (!el) return;
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        setStageSize({ width: el.clientWidth, height: el.clientHeight });
+      }
+    };
+
+    updateStageSize();
+    const rafId = window.requestAnimationFrame(updateStageSize);
+    const el = stageRef.current;
+    const observer =
+      typeof ResizeObserver !== 'undefined' && el
+        ? new ResizeObserver(() => updateStageSize())
+        : null;
+    if (observer && el) {
+      observer.observe(el);
+    }
+    window.addEventListener('resize', updateStageSize);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      window.removeEventListener('resize', updateStageSize);
+    };
+  }, [isRotatedFullscreen, isFullscreen, isYouTube]);
+
+  const ytScaleLayout = useMemo(() => {
+    if (!isYouTube || activeQualityId === 'auto') return null;
+    const meta = YT_QUALITY_META[activeQualityId];
+    if (!meta || stageSize.width <= 0 || stageSize.height <= 0) return null;
+
+    const dpr =
+      meta.height < 1080 && typeof window !== 'undefined'
+        ? Math.min(2, window.devicePixelRatio || 1)
+        : 1;
+    const iframeWidth = Math.max(256, Math.round(meta.width / dpr));
+    const iframeHeight = Math.max(144, Math.round(meta.height / dpr));
+
+    const targetRatio = iframeWidth / iframeHeight;
+    const stageRatio = stageSize.width / stageSize.height;
+    const displayWidth =
+      stageRatio > targetRatio ? stageSize.height * targetRatio : stageSize.width;
+    const displayHeight =
+      stageRatio > targetRatio ? stageSize.height : stageSize.width / targetRatio;
+    const scale = displayWidth / iframeWidth;
+
+    return { displayWidth, displayHeight, iframeWidth, iframeHeight, scale };
+  }, [isYouTube, activeQualityId, stageSize]);
+
+  useEffect(() => {
+    activeQualityIdRef.current = activeQualityId;
+  }, [activeQualityId]);
+
+  useEffect(() => {
+    if (!isYouTube || !ytReady || !ytPlayerRef.current) return;
+    const iframe = ytMountRef.current?.querySelector('iframe');
+    if (ytScaleLayout) {
+      try {
+        if (iframe) {
+          iframe.style.width = `${ytScaleLayout.iframeWidth}px`;
+          iframe.style.height = `${ytScaleLayout.iframeHeight}px`;
+        }
+        ytPlayerRef.current.setSize?.(ytScaleLayout.iframeWidth, ytScaleLayout.iframeHeight);
+      } catch {
+        // Ignore
+      }
+    } else if (iframe) {
+      iframe.style.width = '100%';
+      iframe.style.height = '100%';
+      iframe.removeAttribute('width');
+      iframe.removeAttribute('height');
+    }
+  }, [isYouTube, ytReady, ytScaleLayout]);
 
   // Initialize official YouTube IFrame Player API for seamless auto-synced subtitles
   useEffect(() => {
@@ -497,6 +586,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               const target = event.target;
               if (state === 1 || state === 3 || state === 5) {
                 disableYouTubeCaptions(target);
+                if (activeQualityIdRef.current !== 'auto') {
+                  try {
+                    target.setPlaybackQuality?.(activeQualityIdRef.current);
+                  } catch {
+                    // Ignore
+                  }
+                }
                 syncYouTubeQualities(target);
               }
               // -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
@@ -610,6 +706,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               if (Number.isFinite(frac) && frac >= 0) {
                 setBufferedEnd(frac * d);
               }
+            }
+            const q = ytPlayerRef.current.getPlaybackQuality?.();
+            if (q && YT_QUALITY_META[q]) {
+              setActualQualityLabel((prev) =>
+                prev === YT_QUALITY_META[q].shortLabel ? prev : YT_QUALITY_META[q].shortLabel
+              );
             }
           } catch {
             // Ignore transient bridge error
@@ -1066,28 +1168,119 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (isYouTube && ytPlayerRef.current && ytReady && option.ytQuality) {
       try {
         ytPlayerRef.current.setPlaybackQuality?.(option.ytQuality);
+        const meta = YT_QUALITY_META[option.id];
+        if (meta) {
+          const dpr = meta.height < 1080 ? Math.min(2, window.devicePixelRatio || 1) : 1;
+          ytPlayerRef.current.setSize?.(
+            Math.max(256, Math.round(meta.width / dpr)),
+            Math.max(144, Math.round(meta.height / dpr))
+          );
+        } else {
+          const iframe = ytMountRef.current?.querySelector('iframe');
+          if (iframe) {
+            iframe.style.width = '100%';
+            iframe.style.height = '100%';
+            iframe.removeAttribute('width');
+            iframe.removeAttribute('height');
+          }
+        }
+        // Flush buffered low/high segments so YouTube switches streams immediately
+        const t = ytPlayerRef.current.getCurrentTime?.();
+        if (typeof t === 'number' && Number.isFinite(t) && t > 0.3 && isPlaying) {
+          ytPlayerRef.current.seekTo(t, true);
+        }
       } catch {
         // Ignore
       }
     } else if (hlsRef.current && typeof option.hlsLevel === 'number') {
       hlsRef.current.currentLevel = option.hlsLevel;
+      hlsRef.current.nextLevel = option.hlsLevel;
+      if (option.id !== 'auto') {
+        setActualQualityLabel(option.shortLabel);
+      }
     }
     setOpenMenu(null);
   };
 
-  const toggleFullscreen = useCallback(async () => {
-    const container = containerRef.current;
-    if (!container) return;
+  const exitAllFullscreen = useCallback(async () => {
     try {
-      if (!document.fullscreenElement) {
-        await container.requestFullscreen();
-      } else {
+      screen.orientation?.unlock?.();
+    } catch {
+      // Ignore
+    }
+    setIsRotatedFullscreen(false);
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      if (document.fullscreenElement) {
         await document.exitFullscreen();
+      } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+        await doc.webkitExitFullscreen();
       }
     } catch {
-      // Ignore fullscreen denial
+      // Ignore
     }
   }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    const container = containerRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    if (!container) return;
+
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+    };
+    const activeFsElement = document.fullscreenElement || doc.webkitFullscreenElement;
+
+    if (activeFsElement || isRotatedFullscreen) {
+      await exitAllFullscreen();
+      return;
+    }
+
+    const mobile =
+      window.matchMedia('(pointer: coarse)').matches ||
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+      window.innerWidth < 1024;
+    const inPortrait = window.innerHeight > window.innerWidth;
+
+    let enteredNativeFs = false;
+    try {
+      if (container.requestFullscreen) {
+        await container.requestFullscreen();
+        enteredNativeFs = true;
+      } else if (container.webkitRequestFullscreen) {
+        await container.webkitRequestFullscreen();
+        enteredNativeFs = true;
+      }
+    } catch {
+      enteredNativeFs = false;
+    }
+
+    if (mobile) {
+      let lockedOrientation = false;
+      if (enteredNativeFs) {
+        try {
+          const orientation = screen.orientation as ScreenOrientation & {
+            lock?: (orientation: string) => Promise<void>;
+          };
+          if (orientation?.lock) {
+            await orientation.lock('landscape');
+            lockedOrientation = true;
+          }
+        } catch {
+          lockedOrientation = false;
+        }
+      }
+
+      // iOS Safari & browsers without orientation.lock: flip player 90deg into true landscape fullscreen
+      if (!lockedOrientation && (window.innerHeight > window.innerWidth || inPortrait)) {
+        setIsRotatedFullscreen(true);
+      }
+    }
+  }, [isRotatedFullscreen, exitAllFullscreen]);
 
   const togglePip = async () => {
     const el = videoRef.current;
@@ -1104,11 +1297,44 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   useEffect(() => {
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const fsActive = Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
+      setIsFullscreen(fsActive);
+      if (!fsActive) {
+        try {
+          screen.orientation?.unlock?.();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    const onResizeOrOrientation = () => {
+      if (isRotatedFullscreen && window.innerWidth >= window.innerHeight) {
+        setIsRotatedFullscreen(false);
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    window.addEventListener('resize', onResizeOrOrientation);
+    window.addEventListener('orientationchange', onResizeOrOrientation);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+      window.removeEventListener('resize', onResizeOrOrientation);
+      window.removeEventListener('orientationchange', onResizeOrOrientation);
+    };
+  }, [isRotatedFullscreen]);
+
+  // Unlock orientation cleanly if user navigates away while fullscreen
+  useEffect(() => {
+    return () => {
+      try {
+        screen.orientation?.unlock?.();
+      } catch {
+        // Ignore
+      }
+    };
   }, []);
 
   // Keyboard shortcuts (unified across MP4/HLS and YouTube)
@@ -1117,6 +1343,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (e.key === 'Escape') {
         if (openMenu) {
           setOpenMenu(null);
+        } else if (isRotatedFullscreen) {
+          void exitAllFullscreen();
         } else if (!document.fullscreenElement) {
           persistProgress();
           onBack();
@@ -1138,7 +1366,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         toggleMute();
       } else if (e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        toggleFullscreen();
+        void toggleFullscreen();
       } else if (e.key.toLowerCase() === 'c' && video.subtitles.length > 0) {
         e.preventDefault();
         setActiveTrackId((prev) => (prev === 'off' ? initialTrackId : 'off'));
@@ -1150,6 +1378,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     isGenericEmbed,
     ytApiFallback,
     openMenu,
+    isRotatedFullscreen,
+    exitAllFullscreen,
     onBack,
     persistProgress,
     seekBy,
@@ -1261,7 +1491,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </button>
 
           {openMenu === 'subtitleStyle' && (
-            <div className="fixed inset-x-3 bottom-20 max-h-[70vh] overflow-y-auto sm:inset-x-auto sm:max-h-[80vh] sm:absolute sm:bottom-11 sm:right-0 sm:w-80 bg-[#181818] border border-white/15 rounded-md shadow-2xl p-4 space-y-4 z-40">
+            <div className="fixed inset-x-3 bottom-20 max-h-[min(70vh,calc(100%-5.5rem))] overflow-y-auto sm:inset-x-auto sm:max-h-[80vh] sm:absolute sm:bottom-11 sm:right-0 sm:w-80 bg-[#181818] border border-white/15 rounded-md shadow-2xl p-4 space-y-4 z-40">
               <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
                 <span className="text-xs font-semibold text-white">
                   {copy.subtitleSettings}
@@ -1444,6 +1674,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ? actualQualityLabel
       : selectedQualityOption?.shortLabel || actualQualityLabel || copy.qualityAuto;
 
+  const seekFromPointer = (clientX: number, clientY: number) => {
+    const bar = seekBarRef.current;
+    if (!bar || !duration) return;
+    const rect = bar.getBoundingClientRect();
+    const ratio = isRotatedFullscreen
+      ? (clientY - rect.top) / Math.max(1, rect.height)
+      : (clientX - rect.left) / Math.max(1, rect.width);
+    const clampedRatio = Math.min(1, Math.max(0, ratio));
+    seekToTime(clampedRatio * duration);
+  };
+
+  const effectiveFullscreen = isFullscreen || isRotatedFullscreen;
   const showUnifiedPlayer = !isGenericEmbed && !ytApiFallback;
 
   return (
@@ -1451,7 +1693,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ref={containerRef}
       onMouseMove={revealControls}
       onTouchStart={revealControls}
-      className="fixed inset-0 z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none"
+      className={
+        isRotatedFullscreen
+          ? 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 w-[100dvh] h-[100vw] z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none'
+          : 'fixed inset-0 z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none'
+      }
     >
       {/* Top Bar Overlay: Back to Browse & Title */}
       <div
@@ -1464,7 +1710,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             type="button"
             onClick={() => {
               persistProgress();
-              onBack();
+              void exitAllFullscreen().finally(() => onBack());
             }}
             aria-label={copy.backToBrowse}
             className="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 bg-[#1C1C1C]/85 hover:bg-[#8B5CF6] text-white text-xs sm:text-sm font-medium rounded border border-white/15 transition-colors whitespace-nowrap shrink-0"
@@ -1571,6 +1817,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       ) : (
         <div
+          ref={stageRef}
           className="relative w-full h-full flex items-center justify-center bg-black"
           onClick={() => {
             if (openMenu) {
@@ -1583,10 +1830,34 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         >
           {isYouTube ? (
             <>
-              <div className="relative w-full h-full flex items-center justify-center">
+              <div
+                className="relative flex items-center justify-center overflow-hidden"
+                style={
+                  ytScaleLayout
+                    ? {
+                        width: ytScaleLayout.displayWidth,
+                        height: ytScaleLayout.displayHeight,
+                      }
+                    : { width: '100%', height: '100%' }
+                }
+              >
                 <div
                   ref={ytMountRef}
-                  className="w-full h-full max-h-screen aspect-video pointer-events-none"
+                  className={
+                    ytScaleLayout
+                      ? 'pointer-events-none shrink-0'
+                      : 'w-full h-full max-h-screen aspect-video pointer-events-none'
+                  }
+                  style={
+                    ytScaleLayout
+                      ? {
+                          width: ytScaleLayout.iframeWidth,
+                          height: ytScaleLayout.iframeHeight,
+                          transform: `scale(${ytScaleLayout.scale})`,
+                          transformOrigin: 'center center',
+                        }
+                      : undefined
+                  }
                 />
               </div>
               {/* Transparent click/gesture surface covering YouTube iframe for unified controls & fullscreen */}
@@ -1660,7 +1931,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onBack();
+                  void exitAllFullscreen().finally(() => onBack());
                 }}
                 className="px-4 py-2 bg-[#8B5CF6] text-white text-xs font-semibold rounded"
               >
@@ -1674,12 +1945,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <div
               className={`pointer-events-none absolute inset-x-3 sm:inset-x-6 z-20 flex justify-center transition-[bottom] duration-200 ${
                 controlsVisible
-                  ? 'bottom-20 sm:bottom-24 [@media(max-height:500px)]:bottom-16'
-                  : 'bottom-6 sm:bottom-10 [@media(max-height:500px)]:bottom-4'
+                  ? isRotatedFullscreen
+                    ? 'bottom-16'
+                    : 'bottom-20 sm:bottom-24 [@media(max-height:500px)]:bottom-16'
+                  : isRotatedFullscreen
+                    ? 'bottom-4'
+                    : 'bottom-6 sm:bottom-10 [@media(max-height:500px)]:bottom-4'
               }`}
             >
               <div
-                className={`font-subtitle max-w-[92vw] sm:max-w-[82vw] lg:max-w-4xl text-center px-3 sm:px-4 py-1 sm:py-1.5 rounded font-semibold whitespace-pre-line shadow-lg ${FONT_SIZE_CLASSES[subStyle.fontSize]}`}
+                className={`font-subtitle max-w-[92%] sm:max-w-[82%] lg:max-w-4xl text-center px-3 sm:px-4 py-1 sm:py-1.5 rounded font-semibold whitespace-pre-line shadow-lg ${FONT_SIZE_CLASSES[subStyle.fontSize]}`}
                 style={subtitleBoxStyle}
               >
                 {activeSubtitleText}
@@ -1694,8 +1969,37 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
-            {/* Seek Bar */}
-            <div className="relative flex items-center gap-3 mb-2.5 sm:mb-3">
+            {/* Seek Bar (Pointer-normalized so it works identically in portrait and 90deg CSS landscape) */}
+            <div
+              ref={seekBarRef}
+              role="slider"
+              tabIndex={0}
+              aria-label="Seek video position"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(duration || 100)}
+              aria-valuenow={Math.round(currentTime)}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                isSeekingRef.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                seekFromPointer(e.clientX, e.clientY);
+              }}
+              onPointerMove={(e) => {
+                if (!isSeekingRef.current) return;
+                seekFromPointer(e.clientX, e.clientY);
+              }}
+              onPointerUp={(e) => {
+                if (!isSeekingRef.current) return;
+                isSeekingRef.current = false;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              }}
+              onPointerCancel={() => {
+                isSeekingRef.current = false;
+              }}
+              className="relative flex items-center py-2 mb-1.5 sm:mb-2 cursor-pointer touch-none"
+            >
               <div className="relative w-full h-1.5 bg-white/25 rounded-full overflow-hidden">
                 <div
                   className="absolute inset-y-0 left-0 bg-white/35"
@@ -1706,16 +2010,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   style={{ width: `${progressPercent}%` }}
                 />
               </div>
-              <input
-                type="range"
-                min={0}
-                max={duration || 100}
-                step={0.1}
-                value={currentTime}
-                aria-label="Seek video position"
-                onChange={(e) => seekToTime(Number(e.target.value))}
-                className="absolute inset-0 w-full h-6 -top-2 opacity-0 cursor-pointer"
-              />
             </div>
 
             {/* Control Buttons Row */}
@@ -1814,9 +2108,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     </button>
 
                     {openMenu === 'quality' && (
-                      <div className="absolute bottom-11 right-0 w-44 max-w-[calc(100vw-1.5rem)] bg-[#181818] border border-white/15 rounded shadow-2xl py-1 z-40">
-                        <div className="px-3 py-1.5 text-[11px] font-semibold text-[#B3B3B3] border-b border-white/10">
-                          {copy.quality}
+                      <div className="absolute bottom-11 right-0 w-48 max-w-[calc(100vw-1.5rem)] max-h-[60vh] overflow-y-auto bg-[#181818] border border-white/15 rounded shadow-2xl py-1 z-40">
+                        <div className="px-3 py-1.5 text-[11px] font-semibold text-[#B3B3B3] border-b border-white/10 flex items-center justify-between gap-2">
+                          <span>{copy.quality}</span>
+                          {actualQualityLabel && (
+                            <span className="font-mono-tabular text-[10px] text-white/80">
+                              {copy.qualityPlaying}: {actualQualityLabel}
+                            </span>
+                          )}
                         </div>
                         {qualityOptions.map((opt) => {
                           const isSelected = activeQualityId === opt.id;
@@ -1896,14 +2195,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
                 )}
 
-                {/* Fullscreen (includes Subtitle Overlay!) */}
+                {/* Fullscreen (auto-rotates to landscape on mobile!) */}
                 <button
                   type="button"
                   onClick={toggleFullscreen}
-                  aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                  aria-label={effectiveFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
                   className="p-1.5 sm:p-2 text-[#B3B3B3] hover:text-white transition-colors"
                 >
-                  {isFullscreen ? (
+                  {effectiveFullscreen ? (
                     <Minimize className="w-5 h-5" />
                   ) : (
                     <Maximize className="w-5 h-5" />

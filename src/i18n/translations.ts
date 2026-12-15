@@ -62,6 +62,7 @@ export const UI_COPY = {
     quality: 'Quality',
     qualityAuto: 'Auto',
     qualitySource: 'Original',
+    qualityPlaying: 'Playing',
   },
   th: {
     navHome: 'หน้าแรก',
@@ -124,6 +125,7 @@ export const UI_COPY = {
     quality: 'ความละเอียด',
     qualityAuto: 'อัตโนมัติ',
     qualitySource: 'ต้นฉบับ',
+    qualityPlaying: 'กำลังเล่น',
   },
 } as const;
 
