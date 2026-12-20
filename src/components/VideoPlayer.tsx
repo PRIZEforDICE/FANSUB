@@ -644,6 +644,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               const iframe = ytMountRef.current?.querySelector('iframe');
               if (iframe) {
                 iframe.setAttribute('allowfullscreen', 'true');
+                iframe.setAttribute('playsinline', iosNativeYtMode ? '0' : '1');
+                iframe.setAttribute('webkit-playsinline', iosNativeYtMode ? '0' : '1');
                 iframe.setAttribute(
                   'allow',
                   'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen'
@@ -902,11 +904,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.clearInterval(interval);
   }, [isGenericEmbed, ytApiFallback, embedTimerRunning]);
 
-  // Load & parse SRT/WebVTT subtitle cues whenever activeTrackId changes
+  // Load & parse SRT/WebVTT subtitle cues whenever activeTrackId changes (with one transient retry for mobile networks)
   useEffect(() => {
     let cancelled = false;
+    let retryTimer: number | null = null;
 
-    async function loadCues() {
+    async function loadCues(attempt = 0) {
       if (activeTrackId === 'off') {
         setParsedCues([]);
         return;
@@ -931,14 +934,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             setParsedCues(cues);
           }
         } catch {
-          if (!cancelled) setParsedCues([]);
+          if (cancelled) return;
+          if (attempt < 1) {
+            retryTimer = window.setTimeout(() => {
+              if (!cancelled) {
+                void loadCues(attempt + 1);
+              }
+            }, 800);
+          } else {
+            setParsedCues([]);
+          }
         }
       }
     }
 
-    loadCues();
+    void loadCues(0);
     return () => {
       cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
     };
   }, [activeTrackId, video.subtitles]);
 
@@ -1087,20 +1102,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
   }, [isEmbed, isIos, video.id, video.sourceType, video.videoUrl, copy.qualityAuto]);
 
-  // Sync HTML5 <track> mode: disabled inline (custom styled overlay), enabled inside native iOS AVPlayer fullscreen
-  useEffect(() => {
+  // Helper to sync HTML5 <track> modes by track id.
+  // Inline uses 'hidden' on the active track so iOS Safari preloads & parses VTT cues immediately
+  // without rendering duplicate native captions; native iOS AVPlayer fullscreen switches to 'showing'.
+  const syncNativeTrackModes = useCallback((showInNativeFs: boolean, targetTrackId?: string) => {
     const el = videoRef.current;
-    if (!el || !el.textTracks) return;
-    const activeTrack = video.subtitles.find((s) => s.id === activeTrackId);
-    for (let i = 0; i < el.textTracks.length; i++) {
-      const t = el.textTracks[i];
-      if (isNativeIosVideoFs && activeTrack && t.label === activeTrack.label) {
-        t.mode = 'showing';
+    if (!el) return;
+    const desiredId = targetTrackId ?? activeTrackIdRef.current;
+    const trackEls = el.querySelectorAll('track');
+    trackEls.forEach((trackEl) => {
+      const textTrack = trackEl.track;
+      if (!textTrack) return;
+      const trackId = trackEl.getAttribute('data-track-id');
+      if (desiredId !== 'off' && trackId === desiredId) {
+        textTrack.mode = showInNativeFs ? 'showing' : 'hidden';
       } else {
-        t.mode = 'disabled';
+        textTrack.mode = 'disabled';
       }
-    }
-  }, [video.id, video.subtitles, activeTrackId, isNativeIosVideoFs]);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (isEmbed) return;
+    syncNativeTrackModes(isNativeIosVideoFs, activeTrackId);
+  }, [isEmbed, video.id, video.subtitles, activeTrackId, isNativeIosVideoFs, syncNativeTrackModes]);
 
   // Listen to native iOS <video> fullscreen lifecycle (webkitbeginfullscreen / webkitendfullscreen)
   useEffect(() => {
@@ -1111,23 +1136,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const onBeginNativeFs = () => {
       setIsNativeIosVideoFs(true);
       setIsFullscreen(true);
-      const activeTrack = video.subtitles.find((s) => s.id === activeTrackIdRef.current);
-      if (el.textTracks) {
-        for (let i = 0; i < el.textTracks.length; i++) {
-          const t = el.textTracks[i];
-          t.mode = activeTrack && t.label === activeTrack.label ? 'showing' : 'disabled';
-        }
-      }
+      syncNativeTrackModes(true);
     };
 
     const onEndNativeFs = () => {
       setIsNativeIosVideoFs(false);
       setIsFullscreen(false);
-      if (el.textTracks) {
-        for (let i = 0; i < el.textTracks.length; i++) {
-          el.textTracks[i].mode = 'disabled';
-        }
-      }
+      syncNativeTrackModes(false);
       setCurrentTime(el.currentTime);
       setIsPlaying(!el.paused);
       if (el.duration > 0) {
@@ -1136,13 +1151,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     };
 
+    const onTrackAdded = () => {
+      syncNativeTrackModes(Boolean(el.webkitDisplayingFullscreen));
+    };
+
     el.addEventListener('webkitbeginfullscreen', onBeginNativeFs);
     el.addEventListener('webkitendfullscreen', onEndNativeFs);
+    el.textTracks?.addEventListener('addtrack', onTrackAdded);
     return () => {
       el.removeEventListener('webkitbeginfullscreen', onBeginNativeFs);
       el.removeEventListener('webkitendfullscreen', onEndNativeFs);
+      el.textTracks?.removeEventListener('addtrack', onTrackAdded);
     };
-  }, [isEmbed, video.id, video.subtitles]);
+  }, [isEmbed, video.id, video.subtitles, syncNativeTrackModes]);
 
   // Resume playback from LocalStorage + autoplay safely for MP4/HLS
   const handleLoadedMetadata = () => {
@@ -1152,6 +1173,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     el.volume = volume;
     el.muted = isMuted;
     el.playbackRate = playbackRate;
+    syncNativeTrackModes(isNativeIosVideoFs);
 
     const isHls =
       video.sourceType === 'hls' || video.videoUrl.toLowerCase().includes('.m3u8');
@@ -1471,17 +1493,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
       if (typeof videoEl.webkitEnterFullscreen === 'function' && videoEl.readyState >= 1) {
         try {
+          syncNativeTrackModes(true);
           videoEl.webkitEnterFullscreen();
           return;
         } catch {
+          syncNativeTrackModes(false);
           // Fall through to standard fullscreen fallback below
         }
       }
     }
 
-    // On iOS for YouTube embeds, switch straight into native iOS-compatible YouTube mode
-    // (playsinline=0, controls=1, fs=1, no blocking overlay) so pressing play/fullscreen opens AVPlayer natively
-    if (isIos && isYouTube) {
+    // On iOS for YouTube embeds, ONLY switch to native iOS player when there are no custom subtitles.
+    // When custom fan subtitles exist, keep our unified player so subtitles remain visible in fullscreen
+    // (native iOS AVPlayer cannot render overlaid HTML fan subtitles and YouTube does not host them).
+    if (isIos && isYouTube && video.subtitles.length === 0) {
       persistProgress();
       setOpenMenu(null);
       setIosNativeYtMode((prev) => !prev);
@@ -1540,7 +1565,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         setIsRotatedFullscreen(true);
       }
     }
-  }, [isIos, isEmbed, isYouTube, isRotatedFullscreen, exitAllFullscreen, tryLockLandscape, persistProgress]);
+  }, [isIos, isEmbed, isYouTube, video.subtitles.length, isRotatedFullscreen, exitAllFullscreen, tryLockLandscape, persistProgress, syncNativeTrackModes]);
 
   const togglePip = async () => {
     const el = videoRef.current;
@@ -1981,7 +2006,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     >
       {/* Top Bar Overlay: Back to Browse & Title */}
       <div
-        className={`absolute top-0 inset-x-0 z-30 flex items-center justify-between gap-3 px-4 sm:px-8 py-3 sm:py-5 bg-gradient-to-b from-[#080808]/90 via-[#080808]/50 to-transparent transition-opacity duration-200 ${
+        className={`absolute top-0 inset-x-0 z-40 flex items-center justify-between gap-3 px-4 sm:px-8 py-3 sm:py-5 bg-gradient-to-b from-[#080808]/90 via-[#080808]/50 to-transparent transition-opacity duration-200 ${
           controlsVisible || !showUnifiedPlayer ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
@@ -2117,7 +2142,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               togglePlay();
             }
           }}
-          onDoubleClick={toggleFullscreen}
+          onDoubleClick={() => {
+            if (lastPointerTypeRef.current !== 'touch') {
+              void toggleFullscreen();
+            }
+          }}
         >
           {isYouTube ? (
             <>
@@ -2206,6 +2235,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               {video.subtitles.map((track) => (
                 <track
                   key={track.id}
+                  data-track-id={track.id}
                   kind="subtitles"
                   srcLang={track.lang}
                   label={track.label}
@@ -2259,14 +2289,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           {/* Official-Style Synced Subtitle Overlay (MP4, HLS & YouTube) */}
           {activeSubtitleText && !iosNativeYtMode && (
             <div
-              className={`pointer-events-none absolute inset-x-3 sm:inset-x-6 z-20 flex justify-center transition-[bottom] duration-200 ${
+              style={{
+                transform: 'translate3d(0, 0, 0)',
+                WebkitTransform: 'translate3d(0, 0, 0)',
+              }}
+              className={`pointer-events-none absolute inset-x-3 sm:inset-x-6 z-30 flex justify-center transition-[bottom] duration-200 ${
                 controlsVisible
                   ? isRotatedFullscreen
                     ? 'bottom-16'
                     : 'bottom-20 sm:bottom-24 [@media(max-height:500px)]:bottom-16'
                   : isRotatedFullscreen
-                    ? 'bottom-4'
-                    : 'bottom-6 sm:bottom-10 [@media(max-height:500px)]:bottom-4'
+                    ? 'bottom-6'
+                    : 'bottom-6 sm:bottom-10 [@media(max-height:500px)]:bottom-5'
               }`}
             >
               <div
@@ -2283,7 +2317,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <div
             onClick={(e) => e.stopPropagation()}
             onTouchStart={revealControls}
-            className={`absolute bottom-0 inset-x-0 z-30 px-3 sm:px-8 pt-8 pb-3 sm:pb-6 bg-gradient-to-t from-[#080808]/95 via-[#080808]/70 to-transparent transition-opacity duration-200 ${
+            style={{
+              transform: 'translate3d(0, 0, 0)',
+              WebkitTransform: 'translate3d(0, 0, 0)',
+            }}
+            className={`absolute bottom-0 inset-x-0 z-40 px-3 sm:px-8 pt-8 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-6 bg-gradient-to-t from-[#080808]/95 via-[#080808]/70 to-transparent transition-opacity duration-200 ${
               controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
