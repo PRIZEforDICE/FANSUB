@@ -306,9 +306,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isRotatedFullscreen, setIsRotatedFullscreen] = useState(false);
   const [fillScreen, setFillScreen] = useState(false);
-  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
+  const [viewportSize, setViewportSize] = useState<{
+    width: number;
+    height: number;
+    offsetLeft: number;
+    offsetTop: number;
+  }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
     height: typeof window !== 'undefined' ? window.innerHeight : 720,
+    offsetLeft: 0,
+    offsetTop: 0,
   }));
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
@@ -474,24 +481,28 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     activeTrackIdRef.current = activeTrackId;
   }, [activeTrackId]);
 
-  // Keep exact visible viewport dimensions synced (handles Safari / Chrome mobile bar transitions)
+  // Keep exact visible viewport dimensions & offsets synced (handles iOS Safari / Chrome mobile bar transitions)
   useEffect(() => {
     const syncViewport = () => {
       const vv = window.visualViewport;
       const width = Math.round(vv?.width ?? window.innerWidth);
       const height = Math.round(vv?.height ?? window.innerHeight);
+      const offsetLeft = Math.round(vv?.offsetLeft ?? 0);
+      const offsetTop = Math.round(vv?.offsetTop ?? 0);
       if (width > 0 && height > 0) {
-        setViewportSize({ width, height });
+        setViewportSize({ width, height, offsetLeft, offsetTop });
       }
     };
     syncViewport();
     window.addEventListener('resize', syncViewport);
     window.addEventListener('orientationchange', syncViewport);
     window.visualViewport?.addEventListener('resize', syncViewport);
+    window.visualViewport?.addEventListener('scroll', syncViewport);
     return () => {
       window.removeEventListener('resize', syncViewport);
       window.removeEventListener('orientationchange', syncViewport);
       window.visualViewport?.removeEventListener('resize', syncViewport);
+      window.visualViewport?.removeEventListener('scroll', syncViewport);
     };
   }, []);
 
@@ -1458,19 +1469,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       lock?: (orientation: string) => Promise<void>;
     };
     if (!orientation?.lock) return false;
-    try {
-      await orientation.lock('landscape');
-      return true;
-    } catch {
-      // Android Chrome sometimes needs one animation frame / ~120ms for fullscreen transition to settle
-      await new Promise((r) => window.setTimeout(r, 120));
+
+    const attempts: Array<{ mode: 'landscape' | 'landscape-primary'; delayMs: number }> = [
+      { mode: 'landscape', delayMs: 0 },
+      { mode: 'landscape', delayMs: 120 },
+      { mode: 'landscape-primary', delayMs: 180 },
+      { mode: 'landscape', delayMs: 260 },
+    ];
+
+    for (const attempt of attempts) {
+      if (attempt.delayMs > 0) {
+        await new Promise((r) => window.setTimeout(r, attempt.delayMs));
+      }
       try {
-        await orientation.lock('landscape');
+        await orientation.lock(attempt.mode);
         return true;
       } catch {
-        return false;
+        // Retry next strategy after browser fullscreen transition settles
       }
     }
+    return false;
   }, []);
 
   const toggleFullscreen = useCallback(async () => {
@@ -1536,7 +1554,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const fsOptions: FullscreenOptions = { navigationUI: 'hide' };
     try {
       if (container.requestFullscreen) {
-        await container.requestFullscreen(fsOptions);
+        try {
+          await container.requestFullscreen(fsOptions);
+        } catch {
+          // Some mobile WebViews throw TypeError on navigationUI option
+          await container.requestFullscreen();
+        }
         enteredNativeFs = true;
       } else if (container.webkitRequestFullscreen) {
         await container.webkitRequestFullscreen();
@@ -1545,7 +1568,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     } catch {
       try {
         if (docEl.requestFullscreen) {
-          await docEl.requestFullscreen(fsOptions);
+          try {
+            await docEl.requestFullscreen(fsOptions);
+          } catch {
+            await docEl.requestFullscreen();
+          }
           enteredNativeFs = true;
         } else if (docEl.webkitRequestFullscreen) {
           await docEl.webkitRequestFullscreen();
@@ -1559,9 +1586,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (mobile) {
       const lockedOrientation = enteredNativeFs ? await tryLockLandscape() : false;
       if (lockedOrientation) {
-        setIsRotatedFullscreen(false);
+        // Give OS a brief beat to physically rotate before deciding whether CSS fallback is still needed
+        await new Promise((r) => window.setTimeout(r, 220));
+        if (window.innerWidth >= window.innerHeight) {
+          setIsRotatedFullscreen(false);
+        } else {
+          setIsRotatedFullscreen(true);
+        }
       } else if (window.innerHeight > window.innerWidth || inPortrait) {
-        // Fallback for restricted mobile frames: rotate entire player 90deg edge-to-edge
+        // Fallback for iOS Safari, Portrait Lock, or restricted mobile WebViews:
+        // rotate the inner player wrapper 90deg edge-to-edge (never overridden by :fullscreen)
         setIsRotatedFullscreen(true);
       }
     }
@@ -1583,18 +1617,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   useEffect(() => {
     const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    const isMobileDevice = () =>
+      window.matchMedia('(pointer: coarse)').matches ||
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+      window.innerWidth < 1024;
+
     const onFsChange = () => {
       const fsActive = Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
       setIsFullscreen(fsActive);
       if (fsActive) {
-        const mobile =
-          window.matchMedia('(pointer: coarse)').matches ||
-          /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
-          window.innerWidth < 1024;
-        if (mobile && window.innerHeight > window.innerWidth) {
+        if (isMobileDevice() && window.innerHeight > window.innerWidth) {
           void tryLockLandscape().then((locked) => {
-            if (locked) {
+            if (locked && window.innerWidth >= window.innerHeight) {
               setIsRotatedFullscreen(false);
+            } else if (window.innerHeight > window.innerWidth) {
+              setIsRotatedFullscreen(true);
             }
           });
         }
@@ -1608,8 +1645,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     };
     const onResizeOrOrientation = () => {
-      if (isRotatedFullscreen && window.innerWidth >= window.innerHeight) {
-        setIsRotatedFullscreen(false);
+      if (window.innerWidth >= window.innerHeight) {
+        if (isRotatedFullscreen) {
+          setIsRotatedFullscreen(false);
+        }
+      } else if (isFullscreen && isMobileDevice()) {
+        // User tilted back to portrait while staying fullscreen
+        setIsRotatedFullscreen(true);
       }
     };
     document.addEventListener('fullscreenchange', onFsChange);
@@ -1622,7 +1664,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       window.removeEventListener('resize', onResizeOrOrientation);
       window.removeEventListener('orientationchange', onResizeOrOrientation);
     };
-  }, [isRotatedFullscreen, tryLockLandscape]);
+  }, [isFullscreen, isRotatedFullscreen, tryLockLandscape]);
 
   // Unlock orientation cleanly if user navigates away while fullscreen
   useEffect(() => {
@@ -1990,20 +2032,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     <div
       ref={containerRef}
       onMouseMove={revealControls}
-      style={
-        isRotatedFullscreen
-          ? {
-              width: `${viewportSize.height}px`,
-              height: `${viewportSize.width}px`,
-            }
-          : undefined
-      }
-      className={
-        isRotatedFullscreen
-          ? 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none'
-          : 'fixed inset-0 z-50 bg-[#000000] text-white flex flex-col justify-center select-none overflow-hidden overscroll-none'
-      }
+      className="fixed inset-0 z-50 bg-[#000000] text-white select-none overflow-hidden overscroll-none"
     >
+      <div
+        style={
+          isRotatedFullscreen
+            ? {
+                width: `${viewportSize.height}px`,
+                height: `${viewportSize.width}px`,
+                left: isFullscreen
+                  ? '50%'
+                  : `${viewportSize.offsetLeft + viewportSize.width / 2}px`,
+                top: isFullscreen
+                  ? '50%'
+                  : `${viewportSize.offsetTop + viewportSize.height / 2}px`,
+              }
+            : undefined
+        }
+        className={
+          isRotatedFullscreen
+            ? 'absolute -translate-x-1/2 -translate-y-1/2 rotate-90 bg-[#000000] text-white flex flex-col justify-center overflow-hidden'
+            : 'relative w-full h-full bg-[#000000] text-white flex flex-col justify-center overflow-hidden'
+        }
+      >
       {/* Top Bar Overlay: Back to Browse & Title */}
       <div
         className={`absolute top-0 inset-x-0 z-40 flex items-center justify-between gap-3 px-4 sm:px-8 py-3 sm:py-5 bg-gradient-to-b from-[#080808]/90 via-[#080808]/50 to-transparent transition-opacity duration-200 ${
@@ -2595,6 +2646,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 };
