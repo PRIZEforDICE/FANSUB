@@ -65,6 +65,8 @@ export const UI_COPY = {
     qualityPlaying: 'Playing',
     fillScreen: 'Fill screen',
     fitScreen: 'Fit screen',
+    iosNativeBack: 'Back to Subtitles',
+    iosNativeHint: 'Tap the video or fullscreen icon below to open the iOS player',
   },
   th: {
     navHome: 'หน้าแรก',
@@ -130,6 +132,8 @@ export const UI_COPY = {
     qualityPlaying: 'กำลังเล่น',
     fillScreen: 'ขยายเต็มตา',
     fitScreen: 'พอดีจอ',
+    iosNativeBack: 'กลับไปโหมดซับ',
+    iosNativeHint: 'แตะปุ่มเล่นหรือปุ่มเต็มจอบนคลิปเพื่อเปิดในตัวเล่นวิดีโอ iOS',
   },
 } as const;
 

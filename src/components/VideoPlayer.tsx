@@ -238,6 +238,22 @@ function formatResolutionMeta(height: number, bitrate = 0): { label: string; sho
   return { label: kbps, shortLabel: kbps };
 }
 
+interface WebKitVideoElement extends HTMLVideoElement {
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+  webkitDisplayingFullscreen?: boolean;
+  webkitSupportsFullscreen?: boolean;
+}
+
+function detectIsIos(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return (
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
 const FONT_SIZE_CLASSES: Record<SubtitleSizeKey, string> = {
   sm: 'subtitle-size-sm',
   md: 'subtitle-size-md',
@@ -274,6 +290,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const isYouTube = isEmbed && Boolean(ytVideoId);
   const isGenericEmbed = isEmbed && !ytVideoId;
 
+  const isIos = useMemo(() => detectIsIos(), []);
+  const [iosNativeYtMode, setIosNativeYtMode] = useState(false);
+  const [isNativeIosVideoFs, setIsNativeIosVideoFs] = useState(false);
   const [ytReady, setYtReady] = useState(false);
   const [ytApiFallback, setYtApiFallback] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -302,6 +321,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([]);
   const [activeQualityId, setActiveQualityId] = useState<string>('auto');
   const activeQualityIdRef = useRef<string>('auto');
+  const durationRef = useRef(video.durationSeconds || 0);
+  const currentTimeRef = useRef(0);
+  const volumeRef = useRef(0.9);
+  const isMutedRef = useRef(false);
+  const playbackRateRef = useRef(1);
+  const onProgressUpdatedRef = useRef(onProgressUpdated);
+  const activeTrackIdRef = useRef<string>('off');
   const [actualQualityLabel, setActualQualityLabel] = useState<string>('');
   const [resumedBanner, setResumedBanner] = useState<number | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -417,7 +443,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setActiveQualityId('auto');
     setActualQualityLabel('');
     setQualityOptions([]);
+    setIosNativeYtMode(false);
   }, [video.id]);
+
+  useEffect(() => {
+    durationRef.current = duration;
+  }, [duration]);
+
+  useEffect(() => {
+    currentTimeRef.current = currentTime;
+  }, [currentTime]);
+
+  useEffect(() => {
+    volumeRef.current = volume;
+  }, [volume]);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  useEffect(() => {
+    playbackRateRef.current = playbackRate;
+  }, [playbackRate]);
+
+  useEffect(() => {
+    onProgressUpdatedRef.current = onProgressUpdated;
+  }, [onProgressUpdated]);
+
+  useEffect(() => {
+    activeTrackIdRef.current = activeTrackId;
+  }, [activeTrackId]);
 
   // Keep exact visible viewport dimensions synced (handles Safari / Chrome mobile bar transitions)
   useEffect(() => {
@@ -538,6 +593,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [isYouTube, ytReady, ytScaleLayout]);
 
   // Initialize official YouTube IFrame Player API for seamless auto-synced subtitles
+  // (On iOS native fullscreen mode, mounts with playsinline=0 & controls=1 so tapping opens iOS AVPlayer directly)
   useEffect(() => {
     if (!isYouTube || !ytVideoId) return;
 
@@ -547,6 +603,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setMediaError(null);
     setIsPlaying(false);
     setIsBuffering(false);
+
+    const startAt = Math.max(0, Math.floor(currentTimeRef.current));
 
     loadYouTubeIframeApi()
       .then((YT) => {
@@ -564,14 +622,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           playerVars: {
             rel: 0,
             modestbranding: 1,
-            playsinline: 1,
-            controls: 0,
-            disablekb: 1,
-            fs: 0,
+            playsinline: iosNativeYtMode ? 0 : 1,
+            controls: iosNativeYtMode ? 1 : 0,
+            disablekb: iosNativeYtMode ? 0 : 1,
+            fs: iosNativeYtMode ? 1 : 0,
             iv_load_policy: 3,
             cc_load_policy: 0,
             enablejsapi: 1,
             origin: window.location.origin,
+            ...(startAt > 2 ? { start: startAt } : {}),
           },
           events: {
             onReady: (event) => {
@@ -582,31 +641,56 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               disableYouTubeCaptions(target);
               syncYouTubeQualities(target);
 
-              const ytDuration = target.getDuration();
-              if (Number.isFinite(ytDuration) && ytDuration > 0) {
+              const iframe = ytMountRef.current?.querySelector('iframe');
+              if (iframe) {
+                iframe.setAttribute('allowfullscreen', 'true');
+                iframe.setAttribute(
+                  'allow',
+                  'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen'
+                );
+              }
+
+              const ytDuration = target.getDuration?.();
+              if (typeof ytDuration === 'number' && Number.isFinite(ytDuration) && ytDuration > 0) {
                 setDuration(ytDuration);
               }
 
-              target.setVolume(Math.round(volume * 100));
-              if (isMuted) {
-                target.mute();
+              try {
+                target.setVolume?.(Math.round(volumeRef.current * 100));
+                if (isMutedRef.current) {
+                  target.mute?.();
+                }
+                target.setPlaybackRate?.(playbackRateRef.current);
+              } catch {
+                // Ignore bridge timing errors on older mobile WebViews
               }
-              target.setPlaybackRate(playbackRate);
 
-              const saved = contentService.getWatchProgress(video.id);
-              const effectiveDur =
-                Number.isFinite(ytDuration) && ytDuration > 0
-                  ? ytDuration
-                  : video.durationSeconds;
-              if (
-                saved &&
-                saved.currentTime > 2 &&
-                (!effectiveDur || saved.currentTime < effectiveDur - 2)
-              ) {
-                target.seekTo(saved.currentTime, true);
-                setCurrentTime(saved.currentTime);
-                setResumedBanner(saved.currentTime);
-                window.setTimeout(() => setResumedBanner(null), 6000);
+              if (!iosNativeYtMode && startAt <= 2) {
+                const saved = contentService.getWatchProgress(video.id);
+                const effectiveDur =
+                  typeof ytDuration === 'number' && Number.isFinite(ytDuration) && ytDuration > 0
+                    ? ytDuration
+                    : video.durationSeconds;
+                if (
+                  saved &&
+                  saved.currentTime > 2 &&
+                  (!effectiveDur || saved.currentTime < effectiveDur - 2)
+                ) {
+                  try {
+                    target.seekTo(saved.currentTime, true);
+                  } catch {
+                    // Ignore
+                  }
+                  setCurrentTime(saved.currentTime);
+                  setResumedBanner(saved.currentTime);
+                  window.setTimeout(() => setResumedBanner(null), 6000);
+                }
+              } else if (startAt > 2) {
+                try {
+                  target.seekTo(startAt, true);
+                } catch {
+                  // Ignore
+                }
               }
 
               try {
@@ -648,19 +732,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               setIsPlaying(state === 1);
               setIsBuffering(state === 3);
 
-              const t = target.getCurrentTime();
+              let t = 0;
+              let d = 0;
+              try {
+                t = target.getCurrentTime();
+                d = target.getDuration();
+              } catch {
+                return;
+              }
               if (Number.isFinite(t)) {
                 setCurrentTime(t);
               }
-              const d = target.getDuration();
               if (Number.isFinite(d) && d > 0) {
                 setDuration(d);
               }
               if (state === 0 || state === 2) {
-                const dur = Number.isFinite(d) && d > 0 ? d : duration;
+                const dur = Number.isFinite(d) && d > 0 ? d : durationRef.current;
                 if (Number.isFinite(t) && dur > 0) {
                   contentService.saveWatchProgress(video.id, t, dur);
-                  onProgressUpdated();
+                  onProgressUpdatedRef.current();
                 }
               }
             },
@@ -694,7 +784,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isYouTube, ytVideoId, video.id]);
+  }, [isYouTube, ytVideoId, video.id, iosNativeYtMode]);
 
   // High-frequency ~30fps time sync for YouTube and HTML5 video so HH:MM:SS:FF ticks smoothly
   const lastYtTimeRef = useRef(0);
@@ -733,7 +823,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     let lastRenderPerf = 0;
 
     const tick = (now: number) => {
-      if (now - lastRenderPerf >= 32) {
+      if (!document.hidden && now - lastRenderPerf >= 32) {
         lastRenderPerf = now;
         if (isYouTube && ytPlayerRef.current) {
           try {
@@ -917,7 +1007,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       video.sourceType === 'hls' || video.videoUrl.toLowerCase().includes('.m3u8');
 
     if (isHls) {
-      if (Hls.isSupported()) {
+      // On iOS Safari / WebKit, prefer native HLS so AVPlayer fullscreen, AirPlay & subtitles work seamlessly
+      const canPlayNativeHls = Boolean(videoEl.canPlayType('application/vnd.apple.mpegurl'));
+      if (isIos && canPlayNativeHls) {
+        videoEl.src = video.videoUrl;
+      } else if (Hls.isSupported()) {
         const hls = new Hls({ enableWorker: true });
         hlsRef.current = hls;
         hls.loadSource(video.videoUrl);
@@ -967,10 +1061,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         });
         hls.on(Hls.Events.ERROR, (_evt, data) => {
           if (data.fatal) {
-            setMediaError('Unable to load HLS stream. Check the stream URL or CORS settings.');
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              hls.startLoad();
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              hls.recoverMediaError();
+            } else {
+              setMediaError('Unable to load HLS stream. Check the stream URL or CORS settings.');
+            }
           }
         });
-      } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+      } else if (canPlayNativeHls) {
         videoEl.src = video.videoUrl;
       } else {
         setMediaError('HLS playback is not supported in this browser.');
@@ -985,16 +1085,64 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [isEmbed, video.id, video.sourceType, video.videoUrl, copy.qualityAuto]);
+  }, [isEmbed, isIos, video.id, video.sourceType, video.videoUrl, copy.qualityAuto]);
 
-  // Ensure native HTML5 <track> stays disabled so custom styled subtitle overlay renders without duplication
+  // Sync HTML5 <track> mode: disabled inline (custom styled overlay), enabled inside native iOS AVPlayer fullscreen
   useEffect(() => {
     const el = videoRef.current;
     if (!el || !el.textTracks) return;
+    const activeTrack = video.subtitles.find((s) => s.id === activeTrackId);
     for (let i = 0; i < el.textTracks.length; i++) {
-      el.textTracks[i].mode = 'disabled';
+      const t = el.textTracks[i];
+      if (isNativeIosVideoFs && activeTrack && t.label === activeTrack.label) {
+        t.mode = 'showing';
+      } else {
+        t.mode = 'disabled';
+      }
     }
-  }, [video.id, activeTrackId]);
+  }, [video.id, video.subtitles, activeTrackId, isNativeIosVideoFs]);
+
+  // Listen to native iOS <video> fullscreen lifecycle (webkitbeginfullscreen / webkitendfullscreen)
+  useEffect(() => {
+    if (isEmbed) return;
+    const el = videoRef.current as WebKitVideoElement | null;
+    if (!el) return;
+
+    const onBeginNativeFs = () => {
+      setIsNativeIosVideoFs(true);
+      setIsFullscreen(true);
+      const activeTrack = video.subtitles.find((s) => s.id === activeTrackIdRef.current);
+      if (el.textTracks) {
+        for (let i = 0; i < el.textTracks.length; i++) {
+          const t = el.textTracks[i];
+          t.mode = activeTrack && t.label === activeTrack.label ? 'showing' : 'disabled';
+        }
+      }
+    };
+
+    const onEndNativeFs = () => {
+      setIsNativeIosVideoFs(false);
+      setIsFullscreen(false);
+      if (el.textTracks) {
+        for (let i = 0; i < el.textTracks.length; i++) {
+          el.textTracks[i].mode = 'disabled';
+        }
+      }
+      setCurrentTime(el.currentTime);
+      setIsPlaying(!el.paused);
+      if (el.duration > 0) {
+        contentService.saveWatchProgress(video.id, el.currentTime, el.duration);
+        onProgressUpdatedRef.current();
+      }
+    };
+
+    el.addEventListener('webkitbeginfullscreen', onBeginNativeFs);
+    el.addEventListener('webkitendfullscreen', onEndNativeFs);
+    return () => {
+      el.removeEventListener('webkitbeginfullscreen', onBeginNativeFs);
+      el.removeEventListener('webkitendfullscreen', onEndNativeFs);
+    };
+  }, [isEmbed, video.id, video.subtitles]);
 
   // Resume playback from LocalStorage + autoplay safely for MP4/HLS
   const handleLoadedMetadata = () => {
@@ -1259,6 +1407,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
     setIsRotatedFullscreen(false);
     setFillScreen(false);
+    setIosNativeYtMode(false);
+    const videoEl = videoRef.current as WebKitVideoElement | null;
+    if (videoEl?.webkitDisplayingFullscreen && videoEl.webkitExitFullscreen) {
+      try {
+        videoEl.webkitExitFullscreen();
+      } catch {
+        // Ignore
+      }
+    }
     const doc = document as Document & {
       webkitFullscreenElement?: Element | null;
       webkitExitFullscreen?: () => Promise<void> | void;
@@ -1295,10 +1452,41 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, []);
 
   const toggleFullscreen = useCallback(async () => {
+    const videoEl = videoRef.current as WebKitVideoElement | null;
     const container = containerRef.current as
       | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
       | null;
     if (!container) return;
+
+    // On iOS, immediately jump into the native iOS AVPlayer fullscreen for MP4/HLS
+    // (must run synchronously inside the click handler before any await so WebKit accepts the gesture)
+    if (isIos && !isEmbed && videoEl) {
+      if (videoEl.webkitDisplayingFullscreen && videoEl.webkitExitFullscreen) {
+        try {
+          videoEl.webkitExitFullscreen();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      if (typeof videoEl.webkitEnterFullscreen === 'function' && videoEl.readyState >= 1) {
+        try {
+          videoEl.webkitEnterFullscreen();
+          return;
+        } catch {
+          // Fall through to standard fullscreen fallback below
+        }
+      }
+    }
+
+    // On iOS for YouTube embeds, switch straight into native iOS-compatible YouTube mode
+    // (playsinline=0, controls=1, fs=1, no blocking overlay) so pressing play/fullscreen opens AVPlayer natively
+    if (isIos && isYouTube) {
+      persistProgress();
+      setOpenMenu(null);
+      setIosNativeYtMode((prev) => !prev);
+      return;
+    }
 
     const docEl = document.documentElement as HTMLElement & {
       webkitRequestFullscreen?: () => Promise<void> | void;
@@ -1348,11 +1536,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (lockedOrientation) {
         setIsRotatedFullscreen(false);
       } else if (window.innerHeight > window.innerWidth || inPortrait) {
-        // Fallback for iOS Safari / restricted mobile frames: rotate entire player 90deg edge-to-edge
+        // Fallback for restricted mobile frames: rotate entire player 90deg edge-to-edge
         setIsRotatedFullscreen(true);
       }
     }
-  }, [isRotatedFullscreen, exitAllFullscreen, tryLockLandscape]);
+  }, [isIos, isEmbed, isYouTube, isRotatedFullscreen, exitAllFullscreen, tryLockLandscape, persistProgress]);
 
   const togglePip = async () => {
     const el = videoRef.current;
@@ -1936,7 +2124,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <div
                 className="relative flex items-center justify-center overflow-hidden"
                 style={
-                  ytScaleLayout
+                  ytScaleLayout && !iosNativeYtMode
                     ? {
                         width: ytScaleLayout.displayWidth,
                         height: ytScaleLayout.displayHeight,
@@ -1947,12 +2135,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <div
                   ref={ytMountRef}
                   className={
-                    ytScaleLayout
+                    ytScaleLayout && !iosNativeYtMode
                       ? 'pointer-events-none shrink-0'
-                      : 'w-full h-full max-h-full aspect-video pointer-events-none'
+                      : iosNativeYtMode
+                        ? 'w-full h-full max-h-full aspect-video'
+                        : 'w-full h-full max-h-full aspect-video pointer-events-none'
                   }
                   style={
-                    ytScaleLayout
+                    ytScaleLayout && !iosNativeYtMode
                       ? {
                           width: ytScaleLayout.iframeWidth,
                           height: ytScaleLayout.iframeHeight,
@@ -1963,13 +2153,33 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   }
                 />
               </div>
-              {/* Transparent click/gesture surface covering YouTube iframe for unified controls & fullscreen */}
-              <div className="absolute inset-0 z-10" />
+              {/* Transparent click/gesture surface covering YouTube iframe for unified controls (disabled in iOS native mode so user can open AVPlayer fullscreen directly) */}
+              {!iosNativeYtMode && <div className="absolute inset-0 z-10" />}
+              {iosNativeYtMode && (
+                <div className="absolute bottom-6 inset-x-4 z-30 flex flex-col items-center gap-2.5 pointer-events-none">
+                  <p className="text-[11px] sm:text-xs text-white/90 bg-[#080808]/85 px-3.5 py-1.5 rounded border border-white/15 text-center backdrop-blur-sm">
+                    {copy.iosNativeHint}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      persistProgress();
+                      setIosNativeYtMode(false);
+                    }}
+                    className="pointer-events-auto px-4 py-2 bg-[#8B5CF6] hover:bg-[#6D28D9] text-white text-xs font-semibold rounded shadow-xl transition-colors"
+                  >
+                    {copy.iosNativeBack}
+                  </button>
+                </div>
+              )}
             </>
           ) : (
             <video
               ref={videoRef}
               playsInline
+              x-webkit-airplay="allow"
+              controlsList="nodownload"
               poster={video.heroBannerUrl || video.thumbnailUrl}
               onLoadedMetadata={handleLoadedMetadata}
               onPlay={() => setIsPlaying(true)}
@@ -1999,6 +2209,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   kind="subtitles"
                   srcLang={track.lang}
                   label={track.label}
+                  default={track.id === activeTrackId}
                   src={
                     track.content
                       ? `/api/subtitles/${encodeURIComponent(video.id)}/${encodeURIComponent(track.id)}.vtt`
@@ -2010,7 +2221,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
 
           {/* Center Play Overlay when Paused (or Loading YT Ready) */}
-          {!isPlaying && !mediaError && (
+          {!isPlaying && !mediaError && !iosNativeYtMode && (
             <button
               type="button"
               onClick={(e) => {
@@ -2046,7 +2257,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
 
           {/* Official-Style Synced Subtitle Overlay (MP4, HLS & YouTube) */}
-          {activeSubtitleText && (
+          {activeSubtitleText && !iosNativeYtMode && (
             <div
               className={`pointer-events-none absolute inset-x-3 sm:inset-x-6 z-20 flex justify-center transition-[bottom] duration-200 ${
                 controlsVisible
@@ -2068,6 +2279,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
 
           {/* Bottom Controls Bar */}
+          {!iosNativeYtMode && (
           <div
             onClick={(e) => e.stopPropagation()}
             onTouchStart={revealControls}
@@ -2087,7 +2299,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onPointerDown={(e) => {
                 e.stopPropagation();
                 isSeekingRef.current = true;
-                e.currentTarget.setPointerCapture(e.pointerId);
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // iOS Safari may throw NotFoundError on synthetic touch pointers
+                }
                 seekFromPointer(e.clientX, e.clientY);
               }}
               onPointerMove={(e) => {
@@ -2097,8 +2313,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onPointerUp={(e) => {
                 if (!isSeekingRef.current) return;
                 isSeekingRef.current = false;
-                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                  e.currentTarget.releasePointerCapture(e.pointerId);
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Ignore
                 }
               }}
               onPointerCancel={() => {
@@ -2318,7 +2538,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
                 )}
 
-                {/* Fullscreen (auto-rotates entire screen to landscape on mobile!) */}
+                {/* Fullscreen (native iOS AVPlayer on iOS; landscape fullscreen on Android/Desktop) */}
                 <button
                   type="button"
                   onClick={toggleFullscreen}
@@ -2334,6 +2554,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </div>
             </div>
           </div>
+          )}
         </div>
       )}
     </div>
